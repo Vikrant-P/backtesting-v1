@@ -1,0 +1,820 @@
+# Backtesting Bot — Strategy & Implementation Spec
+
+A backtesting engine that replays a price-based trading strategy against historical data stored in DuckDB, simulating entries and exits on options, futures, or spot.
+
+No live orders, no broker or data-provider integration. Output is CSV.
+
+This is the spec for **v1**, a fresh rewrite of the original engine (`backtesting-sma`). Behaviour matches the original except where listed in [Changes from the original engine](#changes-from-the-original-engine).
+
+---
+
+## 1. Core Principle
+
+**All decisions — SMA, ATR, trailing stop, entry and exit — are computed from the underlying's spot price. Orders are simulated on options, futures, or spot (the underlying itself as the tradable instrument).**
+
+The derivative is the execution vehicle; its own price never influences a decision. It is read solely to record fills and compute P&L.
+
+Example (Nifty 50):
+
+```
+09:15   spot 24600   SMA14 24750     → no signal (below SMA)
+13:15   spot 24800   SMA14 24780     → close crossed above SMA → LONG signal
+                                     → open bull put spread on NIFTY options
+                                     → trail stop computed from NIFTY spot = 24650
+                                     → hold until NIFTY spot breaches 24650
+```
+
+---
+
+## 2. Data Source
+
+**Database:** DuckDB, `market_data`
+
+### Schema
+
+#### `cash` — underlying spot OHLCV
+
+```sql
+CREATE TABLE cash (
+  symbol     VARCHAR,
+  timeframe  VARCHAR,
+  ts         TIMESTAMP,
+  open       DOUBLE,
+  high       DOUBLE,
+  low        DOUBLE,
+  "close"    DOUBLE NOT NULL,
+  volume     DOUBLE,
+  vix_close  DOUBLE,
+  PRIMARY KEY (symbol, timeframe, ts)
+);
+```
+
+| Column | Type | Notes |
+|---|---|---|
+| `symbol` | VARCHAR | Underlying, e.g. `NIFTY` |
+| `timeframe` | VARCHAR | Candle timeframe: `1m`, `1hr`, `2h`, `4h`, `1d`, ... **`5m` will be added** for the stop-breach check (§4) |
+| `ts` | TIMESTAMP | Candle open time, naive IST |
+| `open` / `high` / `low` / `close` | DOUBLE | OHLC. **Source of every decision** — SMA, ATR, crossover, trailing stop |
+| `volume` | DOUBLE | Not used |
+| `vix_close` | DOUBLE | Not used |
+
+The **only** table with a `timeframe` column. Signal-timeframe candles and `5m` breach-check candles both come from here, differing only by the `timeframe` filter.
+
+#### `options` — option prices
+
+```sql
+CREATE TABLE options (
+  symbol       VARCHAR,
+  ts           TIMESTAMP,
+  expiry       DATE,
+  option_type  ENUM('CALL', 'PUT'),
+  strike       DOUBLE,
+  "close"      DOUBLE,
+  oi           BIGINT
+);
+```
+
+| Column | Type | Notes |
+|---|---|---|
+| `symbol` | VARCHAR | Underlying, e.g. `NIFTY` — not a contract symbol |
+| `ts` | TIMESTAMP | Minute timestamp, naive IST. **1-minute data only** — no `timeframe` column |
+| `expiry` | DATE | Contract expiry |
+| `option_type` | ENUM | `CALL` or `PUT` (uppercase) |
+| `strike` | DOUBLE | Strike price |
+| `close` | DOUBLE | Option premium. **The only price available** — no open/high/low, no bid/ask |
+| `oi` | BIGINT | Open interest. Not used |
+
+A contract is identified by `(symbol, expiry, option_type, strike)`; a price point by that plus `ts`. Available strikes are discovered by querying this table for a given `(symbol, expiry, ts)` — there is no strike-step rule (§6).
+
+Sample rows:
+
+```
+symbol │ ts                  │ expiry     │ option_type │ strike  │ close  │ oi
+NIFTY  │ 2019-02-11 09:16:00 │ 2019-02-14 │ CALL        │ 10600.0 │ 306.95 │ 0
+NIFTY  │ 2019-02-11 09:16:00 │ 2019-02-14 │ CALL        │ 10800.0 │ 116.0  │ 0
+```
+
+#### `futures` — futures prices
+
+```sql
+CREATE TABLE futures (
+  symbol          VARCHAR,
+  ts              TIMESTAMP,
+  expiry          DATE,
+  "close"         DOUBLE,
+  implied_future  DOUBLE
+);
+```
+
+| Column | Type | Notes |
+|---|---|---|
+| `symbol` | VARCHAR | Underlying, e.g. `NIFTY` |
+| `ts` | TIMESTAMP | Minute timestamp, naive IST. **1-minute data only** |
+| `expiry` | DATE | Contract expiry |
+| `close` | DOUBLE | Futures price. **The only price available** |
+| `implied_future` | DOUBLE | Not used |
+
+A contract is identified by `(symbol, expiry)`.
+
+Sample rows:
+
+```
+symbol │ ts                  │ expiry     │ close    │ implied_future
+NIFTY  │ 2019-02-01 09:16:00 │ 2019-02-28 │ 10875.05 │ 10871.35
+NIFTY  │ 2019-02-01 09:17:00 │ 2019-02-28 │ 10883.05 │ 10879.05
+```
+
+#### `option_expiries` / `future_expiries` — valid expiry dates
+
+```sql
+CREATE TABLE option_expiries (symbol VARCHAR, expiry DATE);
+CREATE TABLE future_expiries (symbol VARCHAR, expiry DATE);
+```
+
+| Column | Type | Notes |
+|---|---|---|
+| `symbol` | VARCHAR | Underlying |
+| `expiry` | DATE | A valid expiry date for that underlying |
+
+Used for expiry selection (§6, §7) — pick the nearest `expiry` at least `days_to_expiry` calendar days from the entry date. `option_expiries` contains both weekly and monthly expiries where applicable.
+
+#### SQL note
+
+`close` is a reserved word — quote it as `"close"` in every query. `open`, `high` and `low` are safer but should be quoted consistently for the same reason.
+
+### Coverage
+
+- Spot (`cash`): 2015 → present.
+- Options and futures: 2020 → present.
+
+Backtest windows are expected to start from 2020 onward when options or futures instruments are present. **Spot-only backtests may start at cash-table coverage (2015 onward)**, subject to warm-up needs (§11) and per-symbol coverage validation. Mixed configs (spot + any derivative instrument) remain bounded by whichever derivative instruments are present. Spot history before `start_date` is still used for indicator warm-up (§11).
+
+### Unused columns
+
+`vix_close`, `oi` and `implied_future` are present in the data but **not used** anywhere in this spec. Documented here so they aren't mistaken for wired-in inputs.
+
+### Timestamps
+
+All `ts` values are treated as **naive IST**. No timezone conversion is performed anywhere in the engine.
+
+### Symbol convention
+
+`cash.symbol`, `options.symbol` and `futures.symbol` share one convention (e.g. `NIFTY` in all three). Contracts are identified by `(symbol, expiry, strike, option_type)` for options and `(symbol, expiry)` for futures.
+
+### Startup validation
+
+Before any run starts, validate for every configured instrument and every `timeframe` in the parameter grid (§10):
+
+- rows exist in `cash` at that signal timeframe **and** at `5m`, covering `start_date`–`end_date`
+- for `options`/`futures` instruments (per `instrument_type`): rows exist in the derivative table covering the same range, and the relevant expiry table has entries covering the range. **Spot instruments check `cash` only** — no derivative-table or expiry-table validation applies
+- every signal timeframe is ≥ 1h
+- warm-up history before `start_date` (§11) is checked too, but a shortage is only a **warning** that delays the first eligible signal, never a failure
+
+On failure, abort before any run starts with one message listing every problem found (not just the first) — rather than discovering it partway through a long sweep.
+
+### Fill price
+
+`options` and `futures` carry only `close` (no bid/ask). **All simulated fills use `close`.** No slippage is modeled. This is a known simplification.
+
+### Timestamp lookup — `data_lookahead`
+
+Decision timestamps (e.g. a 4h candle's open) may not land on an available 1-minute row in `options`/`futures`. Lookup logic:
+
+1. Try an **exact timestamp match**.
+2. If absent, look **forward** up to `data_lookahead` minutes (config: `0`, `1`, `5`, ...) for the nearest available row.
+3. If still absent: **skip the trade.** Record it in the trade log with price fields as `NA` and a reason code — every signal appears in the report, filled or not.
+
+`data_lookahead` is a single global config value in minutes, applied to every options/futures price lookup, on both entry and exit.
+
+Lookup details:
+
+- The window `[ts, ts + data_lookahead]` is inclusive at both ends.
+- The **first** row in the window decides. If its `close` is `NULL`, the lookup is a skip, even when a later row in the window has a price.
+- **Options entry** uses one anchor minute for both legs. The anchor is the earliest minute in the window with any non-`NULL` close for that `(symbol, expiry, option_type)`. Strikes are the distinct strikes with a non-`NULL` close at the anchor. Both legs are priced at the anchor.
+- **Options exit** looks up each leg independently over the full window, short leg first. The two legs can match different minutes.
+- The matched minute of each exit lookup is kept: the latest of them is the trade's **exit fill timestamp**, used by the equity look-ahead guard (§7c).
+
+**Entry-side failure** → signal skipped, reason `no_data_entry`, no position opened. Skipped signals do not block a later fresh cross.
+
+**Exit-side failure** → the trade is skipped and closed out in the report, reason `no_data_exit`, exit price and net P&L recorded as `NA`. The position is treated as terminated for engine purposes (no further tracking), and the trade contributes nothing to the equity curve, sizing (§7c) or metrics. `NA` trades are counted and reported separately so an implausible skip rate is visible rather than silent.
+
+---
+
+## 3. Signal Generation
+
+### Timeframe
+
+- The signal timeframe is a **parameter-grid key** (`timeframe`, §10), so one config can test several timeframes per instrument (e.g. `[1h, 4h]`).
+- **Hard validation:** must be **1 hour or above** (`1h`, `2h`, `4h`, `1d`); the run aborts at startup otherwise.
+- Read from `cash` at that `timeframe`, filtered by `symbol`.
+- Historical candles in `cash` are complete by construction, so there is no in-progress candle to drop (unlike a live feed).
+
+### Trigger lines
+
+Every entry signal is a candle close crossing a **trigger line** on the signal timeframe:
+
+- `SMA` = SMA(`sma_period`) of close.
+- `FILTER_SMA` = SMA(`long_sma_filter_period`) of close — only when `enable_long_sma_filter` is `true` (§10).
+
+| | Long trigger line | Short trigger line |
+|---|---|---|
+| Filter off (default) | `SMA` | `SMA` |
+| Filter on | `max(SMA, FILTER_SMA)` | `min(SMA, FILTER_SMA)` |
+
+With the filter on, a LONG needs the close above **both** SMAs and a SHORT needs it below **both**. The signal fires on the candle where that **becomes** true — whichever of the two SMAs is crossed second. Already being above both is not enough; it has to become true on that candle. With the filter off, both lines are the plain SMA: the original SMA-crossover strategy, unchanged.
+
+### Entry conditions
+
+| Direction | Condition | Options action | Futures action | Spot action |
+|---|---|---|---|---|
+| Long | Close crosses **above** the long trigger line | Open **bull put spread** | **Buy** futures contract | **Buy** |
+| Short | Close crosses **below** the short trigger line | Open **bear call spread** | **Short** futures contract | **Short** |
+
+- A candle's **side** of a line is above if `close > line` and below if `close < line`. An **exact tie inherits the previous candle's side**, so a close equal to the line is never a cross by itself.
+- A cross requires the **previous** candle to be on the opposite side, with non-`NaN` line values on both candles. If price is already on one side at the start of the evaluation window, no signal fires until an actual cross occurs.
+- LONG and SHORT can never fire on the same candle — a close can't be above `max(SMA, FILTER_SMA)` and below `min(SMA, FILTER_SMA)` at once.
+- A cross on the last candle of the data is dropped: there is no next candle to enter on.
+- **Entry is taken at the next candle's open** after the crossing candle closes. "Next candle" means the next row in the data (which may be the next trading day's first candle), never timestamp arithmetic.
+- Whether a signal actually opens a position depends on the eligibility and re-entry rules below.
+
+Example (`4h` timeframe, filter off):
+
+```
+2020-01-01 09:15   O=100  H=150  L=90   C=140   SMA14=130   → close (140) > SMA (130): CROSSOVER CANDLE
+2020-01-01 13:15   O=142  H=152  L=123  C=153   SMA14=143   → ENTRY at this candle's open (142)
+```
+
+The cross is detected on the 09:15 close; the position opens at 13:15's **open** (142), not at 09:15's close (140).
+
+Example (`4h` timeframe, `sma_period: 7`, filter on with `long_sma_filter_period: 50`):
+
+| Candle | Close | SMA(7) | SMA(50) | Long trigger line | Result |
+|---|---|---|---|---|---|
+| 1 | 24,600 | 24,550 | 24,700 | 24,700 | Above SMA(7) but below SMA(50): no signal |
+| 2 | 24,750 | 24,580 | 24,705 | 24,705 | Now above both — crossed above the long trigger line → **LONG**, entered at candle 3's open |
+
+### Entry candle exclusion — no look-ahead
+
+At the moment of entry (13:15:00), the entry candle's high, low and close do not yet exist. Therefore:
+
+> **All indicator values used for an entry decision — SMA, FILTER_SMA, ATR, and the initial stop — are computed from candles up to and including the crossover candle. The entry candle is excluded.**
+
+Concretely: `ATR`, `SMA` and `FILTER_SMA` are read at the crossover candle's index, never at the entry candle's index. Naively computing indicators across the full frame and reading the entry candle's row injects look-ahead bias and inflates results.
+
+The entry candle **is** included later, once it has closed, in `highest_high_since_entry` / `lowest_low_since_entry` for the trailing-stop ratchet (§4). Excluded at entry; included in every ratchet thereafter.
+
+### Entry reference price
+
+`entry_price` for all stop mathematics is the **underlying's** entry-candle open (142 in the example above) — never an option or futures fill price. Option/futures prices are recorded for P&L only.
+
+### Options/futures price at entry
+
+`options` and `futures` hold only `close`, but at 1-minute resolution the close of the minute bar at the entry timestamp is an acceptable proxy for the fill. Resolved via the `data_lookahead` rule (§2).
+
+### Eligibility
+
+A signal opens a position only when all of these hold:
+
+- **Flat.** The instrument has no open position (§5). Signals while a position is open are ignored in both directions and are never acted on later.
+- **Warmed up and in the window.** The crossover candle is at or after `start_date` and has full warm-up history behind it (§11).
+- **Direction enabled.** `enable_long_positions` / `enable_short_positions` (grid keys, §10, default `true`). A signal in a disabled direction is ignored, counted (`long_disabled` / `short_disabled`) and never fires later. It doesn't affect re-entry arming.
+- **Re-entry allows it** (below).
+
+A signal that passes these checks can still be skipped at entry: `no_data_entry` if its prices can't be resolved (§2), or `insufficient_margin` if dynamic sizing finds less than one lot (§7c).
+
+### Re-entry
+
+`re_entry_mode` (top-level, default `strict_reset`) decides which signal may open the next position after an exit:
+
+- **`immediate`:** the first signal whose crossover candle closes after the exit, in either direction.
+- **`strict_reset`:** after a LONG exits, the strategy is **unarmed** until a candle that starts after the exit closes strictly **below the long trigger line**. After a SHORT exits, until one closes strictly **above the short trigger line**. That arming candle's own signal (if any) is ignored; the next signal after it fires, in either direction. With the filter off this means "price must close back across the SMA, then cross again".
+- **After a skipped entry** (`no_data_entry`, `insufficient_margin`): armed again immediately in both modes. A skip never opened a position, so there is nothing to reset from.
+
+Precise selection rule, used by both modes: after an exit at `exit_ts`, the next position comes from the first cross (in candle order) whose **entry candle starts after `exit_ts`** and which passes eligibility. For `strict_reset`, the arming candle must also start strictly after `exit_ts`, come before the crossover candle, and close strictly beyond the trigger line (an exact tie does not arm). After a skip or a direction-disabled signal, the next candidate's entry candle must start after the skipped signal's entry candle. Direction-disabled signals are counted only while flat and armed.
+
+The engine picks the next signal as soon as the account is flat (straight after an exit or a skip), so every entry opens on its own entry candle's first 5m bar.
+
+Example (filter off): a LONG is stopped out while price is still above the SMA, then a candle closes below the SMA.
+
+- `immediate`: that cross down → **SHORT**.
+- `strict_reset`: that candle only arms the strategy. The next cross — usually price going back above the SMA → **LONG** — fires.
+
+With the filter on, `strict_reset` after a LONG arms on a close below `max(SMA, FILTER_SMA)`. In an uptrend a dip below `SMA` is enough, and the next close back above both SMAs re-enters LONG.
+
+---
+
+## 4. Exit — ATR Trailing Stop (Chandelier Exit)
+
+### Formula
+
+```
+Long:
+  new_stop      = highest_high_since_entry - (ATR × multiplier)
+  trailing_stop = max(previous_stop, new_stop)
+
+Short:
+  new_stop      = lowest_low_since_entry + (ATR × multiplier)
+  trailing_stop = min(previous_stop, new_stop)
+```
+
+- Uses candle **highs/lows** (standard Chandelier Exit convention), not closes.
+- **Initial stop at entry:** `entry_price ∓ (ATR × multiplier)`, where both `entry_price` (underlying's entry-candle open) and `ATR` (as of the crossover candle) follow §3.
+- `highest_high_since_entry` / `lowest_low_since_entry` include the entry candle once it closes, and **ratchet only on completed signal-timeframe candles**.
+- ATR period configurable per instrument (default `24`); multiplier configurable per instrument.
+- Indicators computed with **ta-lib**; other libraries fine elsewhere.
+
+### Dual-timeframe evaluation
+
+The stop **level** and the stop **check** run on different timeframes:
+
+| Concern | Timeframe | Rationale |
+|---|---|---|
+| ATR calculation | Signal timeframe (e.g. 4h) | A 5-min ATR gives a stop ~10× tighter — instant stop-outs |
+| `highest_high` / `lowest_low` since entry | Signal timeframe (e.g. 4h) | Stop level ratchets slowly and predictably |
+| **Breach check** | **5-min candle close** | Waiting for a 4h close would delay exits by 2–3 hours |
+
+Both series read from `cash`, at the configured `timeframe` and at `5m`. **Net effect: a slow-moving stop level, checked frequently.**
+
+Exit fires when a **5-min close of the underlying** is beyond the trail stop. The exit fill timestamp is that 5-min bar's close time; option/futures exit prices are resolved at that timestamp via `data_lookahead`.
+
+### Market-open gap
+
+At the first `5m` bar of each trading day, check that bar's **open** against the stored trail stop. If already breached, exit at that open price. From the second `5m` bar onward, revert to normal 5-min-close checks.
+
+### Intraday data gaps — `max_data_gap_minutes`
+
+If `5m` bars are missing while a position is open, the engine would otherwise step straight across the hole and never see a stop breach that occurred inside it — silently overstating results.
+
+- Config: `max_data_gap_minutes` (e.g. `15`).
+- While a position is open, if the next `5m` bar's timestamp is further than `max_data_gap_minutes` after the previous bar's, treat it as a **gap**.
+- Normal session boundaries (15:30 → next day 09:15, weekends, exchange holidays) are **not** gaps — those are covered by the market-open rule above.
+- On the first bar after a gap, check its **open** against the stored stop and exit at that price if breached. Same code path as the market-open rule.
+- Record `data_gap_count` and `total_gap_minutes` on the trade row so affected trades can be filtered or discounted during review.
+
+### Bar-by-bar mechanics
+
+The breach series is the `5m` cash bars from `start_date` through `end_date`. A bar with timestamp `ts` closes at `ts + 5 min`. Trading days are the dates present in this series; there is no holiday calendar.
+
+**Signal candle completion.** A signal candle completes at the next candle's `ts` when that candle is on the same date (a 09:15 4h candle completes at 13:15). Otherwise it completes at the close of that date's last 5m bar (normally 15:30). A date with no 5m bars never completes. A completed candle is applied at the first 5m bar whose close time is at or after its completion, **before** that bar is checked, so the bar is checked against the updated stop. The ratchet uses the completed candle's own ATR; if that ATR is `NaN`, the stop, highest high and lowest low are carried unchanged.
+
+**Checks.** While a position is open, each 5m bar (including the bar it opens on) runs exactly one of these, in order:
+
+1. **Force-close** (§8): the last bar of a date on or after the force-close day. Exit at the bar's close, stamped at its close time.
+2. **First bar of a date:** check the **open** only. Exit at the open, stamped at the bar's own `ts`.
+3. **Gap:** same date and `ts − previous ts > max_data_gap_minutes`. Add 1 to `data_gap_count` and `(ts − previous ts) − 5` minutes to `total_gap_minutes`, then check the open only, as in 2. A session boundary is any change of date.
+4. Otherwise check the **close**. Exit at the close, stamped at the bar's close time.
+
+A breach is strict: a price exactly equal to the stop is not a breach.
+
+---
+
+## 5. Position Rules
+
+- **Maximum one open position per instrument at a time.**
+- While a position is open, further crossover signals — in either direction — are **ignored**. Positions terminate only via the trailing stop (§4), force-close (§8), or an exit-side data failure (§2).
+- After an exit, re-entry follows `re_entry_mode` (§3).
+- **No daily trade cap** and **no max-daily-loss / circuit breaker** in backtesting. Every valid signal that arrives while flat is taken.
+
+---
+
+## 6. Options Execution (Simulated)
+
+### Contract selection
+
+- **Expiry:** nearest expiry in `option_expiries` that is at least `days_to_expiry` **calendar days** out from the entry date.
+- **Short leg:** the strike nearest to spot among strikes actually present in `options` for that `(symbol, expiry, ts)` — the ATM strike is derived from available market data, not from a separate rounding rule.
+- **Hedge leg:** `hedge_strikes_away` strikes from the short leg, counted in strikes actually present in the data for that expiry (e.g. `4` = 4 distinct strikes away, not 4 × a configured step).
+
+### Leg construction
+
+| Signal | Spread | Option type | Short leg | Hedge leg |
+|---|---|---|---|---|
+| Long | Bull put spread | `PUT` (both legs) | ATM strike (sell) | **Lower** strike (buy) |
+| Short | Bear call spread | `CALL` (both legs) | ATM strike (sell) | **Higher** strike (buy) |
+
+### Quantity
+
+```
+quantity = lots × contract_multiplier
+```
+
+- `lots` — from position sizing (§7c): the fixed `lot_size` when dynamic sizing is off, sized from equity when it's on.
+- `contract_multiplier` — units per lot, configured explicitly per instrument (NSE lot sizes have been revised several times over the data period; the value used should match the period being tested).
+- Both legs trade the same quantity. Margin per lot is based on the spread's width (§7c).
+
+### Fills
+
+- Entry: **long (hedge) leg first, then short leg.** Exit: **short leg first, then long leg.**
+- Both legs fill unconditionally at their `close` price via the `data_lookahead` lookup — a price replay has no order book to reject a fill, so leg-failure and partial-fill logic do not apply.
+- If either leg's price is unresolvable within `data_lookahead`, the whole signal is skipped rather than partially entered (§2).
+
+### P&L
+
+```
+gross_pnl = (net_credit_at_entry - net_debit_at_exit) × quantity
+
+net_credit_at_entry = short_leg_price_entry - hedge_leg_price_entry
+net_debit_at_exit   = short_leg_price_exit  - hedge_leg_price_exit
+
+net_pnl = gross_pnl - total_costs   (§9)
+```
+
+### Spread exit
+
+Both legs are closed together at the same timestamp when the trailing stop triggers or force-close fires.
+
+---
+
+## 7. Futures Execution (Simulated)
+
+- Contract: nearest expiry in `future_expiries` at least `days_to_expiry` **calendar days** out.
+- Entry and exit fill at `futures.close` for the resolved timestamp (subject to `data_lookahead`).
+- `quantity = lots × contract_multiplier`, with `lots` from position sizing (§7c), as for options.
+- `gross_pnl = (exit_price - entry_price) × quantity` for longs; inverted for shorts.
+- Same trailing-stop exit logic as options (§4).
+
+---
+
+## 7b. Spot Execution (Simulated)
+
+`instrument_type: spot` trades the underlying itself — there is no derivative leg and no contract chain. Both fill prices are values the engine has already frozen:
+
+- **Entry fill = the entry-candle open** (`EntryIntent.entry_ref_price`, §3) — identical, by construction, to the price the initial stop is computed from.
+- **Exit fill = the breaching 5m bar's close** (`ClosedPosition.exit_price`, §4); a gap-through-stop exit fills at the market-open bar's open per §4, with spot-native prices. **No `data_lookahead` lookup occurs on the spot path** (no derivative row to resolve).
+
+### Sizing
+
+```
+quantity = lots          (one lot = one share)
+```
+
+- `lots` comes from position sizing (§7c), the same as every other instrument type: a fixed `lot_size` shares when dynamic sizing is off, sized from equity when it's on. Margin per share is the entry price — 100%, delivery, no leverage.
+- `SHORT` positions size **identically** on the entry price (no separate short formula).
+- Spot blocks take no `contract_multiplier`.
+
+### P&L and costs
+
+- `gross_pnl = (exit_price - entry_price) × quantity` for longs; inverted for shorts — the futures formula (§7), reused verbatim.
+- Charges use the **equity delivery** rate table (§9) on both orders, always.
+
+### Short positions
+
+Simulated shorts are fully symmetric with futures shorts — no overnight-short realism (borrow, SLB, or uptick rules) is modeled. This is an accepted abstraction, consistent with §13.
+
+### No-expiry semantics
+
+Spot positions carry **no contract expiry**: `force_close` (§8) never applies, and a position whose stop never breaches is reported as `open_at_end`. Direction gating (`enable_long_positions` / `enable_short_positions`, §10) behaves identically to derivatives.
+
+---
+
+## 7c. Position Sizing & Margin
+
+All three instrument types size the same way. Each type defines how many units make one lot and how much margin one lot needs.
+
+### Margin per lot
+
+| Type | Units per lot | Margin per lot |
+|---|---|---|
+| Options spread | `contract_multiplier` | `abs(short_strike − hedge_strike) × contract_multiplier`: the spread's maximum loss, ignoring the credit received (slightly conservative) |
+| Futures | `contract_multiplier` | `margin_pct × futures entry fill × contract_multiplier` |
+| Spot | 1 | the entry fill: 100%, no leverage |
+
+Margin comes from the trade's own entry fill (the strikes and prices resolved at entry), so it follows the price level of the period being tested.
+
+### Equity
+
+```
+equity_at_entry = starting_capital + Σ net_pnl of trades whose exit fill timestamp ≤ this entry's entry_ts
+```
+
+- One position at a time (§5) means the account is always flat at entry, so realised P&L is the whole account. No mark-to-market is needed.
+- `NA` trades and skips add nothing (§2).
+- **Look-ahead guard:** an exit price found by looking forward (`data_lookahead`, §2) can carry a timestamp later than the next entry. That trade's P&L is left out of that entry's equity and counts from the following entry on, so sizing never uses a price from the future.
+- Each sweep cell (§10) keeps its own equity, starting from its instrument's `starting_capital`.
+
+### Sizing
+
+Set by the top-level `dynamic_position_sizing` (default `false`):
+
+| | `false` (default) | `true` |
+|---|---|---|
+| Lots | `lot_size`, fixed | `floor(equity_at_entry × margin_utilization / margin_per_lot)`, capped at `max_lots` if set |
+| Margin check | none | `lots < 1` → skip with reason `insufficient_margin` |
+| Trade return (§12) | `net_pnl / starting_capital` | `net_pnl / equity_at_entry` |
+
+- The entry fill is resolved first. A signal whose prices can't be resolved is `no_data_entry` (§2) and never reaches sizing.
+- An `insufficient_margin` skip opens nothing. It appears in the trade log like any other skip, and the strategy is armed again immediately (§3). Margin depends on the entry price and strikes, so a later signal can still fill even though a flat account's equity doesn't change.
+- `margin_required = lots × margin_per_lot` is recorded on every filled trade in **both** modes, so a fixed-lot run shows how much capital it actually needed.
+- `margin_utilization` (0 < x ≤ 1) leaves a buffer: equity beyond the margin in use absorbs losses during a trade. It stands in for margin calls, which are not modeled (§13).
+
+Example (futures, NIFTY at 26,000, `contract_multiplier: 65`, `margin_pct: 0.12`, `margin_utilization: 0.8`):
+
+- Margin per lot = 0.12 × 26,000 × 65 = ₹2,02,800.
+- Equity ₹5,00,000 → floor(4,00,000 / 2,02,800) = **1 lot**.
+- Equity ₹1,90,000 → floor(1,52,000 / 2,02,800) = 0 → skipped as **`insufficient_margin`**.
+
+---
+
+## 8. Force-Close Before Expiry
+
+- Config: `force_close_before_days_remain_expiry`, in **calendar days**.
+- When the contract's expiry is that many calendar days away, the position is force-closed **at market close** on that day, at the corresponding `close` price — independent of the trailing stop.
+- Exit reason recorded as `force_close`.
+- Without this, a position whose stop never triggers could be carried into expiry/settlement.
+- **Force-close day:** start from `expiry − force_close_before_days_remain_expiry` and step back one day at a time while that date has no 5m data, but never before the entry date. A force-close day on a holiday therefore moves earlier.
+- **End of data:** if the force-close day is after the last date in the data, the step-back lands on the final trading day, so an options/futures position still open at the end is force-closed on the final bar with reason `force_close`. Spot has no expiry: a spot position still open at the end gets no trade row and is counted in the summary's `open_at_end`.
+
+---
+
+## 9. Cost Model
+
+Slippage is not modeled (only `close` prices are available), but **transaction costs are**, based on Zerodha's published charges, applied **per leg, per execution** (entry and exit are separate chargeable events):
+
+| Charge | Options | Futures | Spot (Equity Delivery) |
+|---|---|---|---|
+| Brokerage | Flat ₹20 per executed order | min(0.03% of turnover, ₹20) per executed order | Flat ₹10 per executed order |
+| STT | 0.15% of premium, **sell side only** | 0.05% of turnover, sell side only | 0.1% of turnover, **buy & sell (both sides)** |
+| Transaction charges (NSE) | 0.03553% of premium | 0.00183% of turnover | 0.00307% of turnover |
+| SEBI charges | ₹10 per crore of turnover | ₹10 per crore of turnover | ₹10 per crore of turnover |
+| Stamp duty | 0.003% of premium, **buy side only** | 0.002% of turnover, buy side only | 0.015% of turnover, **buy side only** |
+| GST | 18% on (brokerage + SEBI + transaction charges) | 18% on (brokerage + SEBI + transaction charges) | 18% on (brokerage + SEBI + transaction charges) |
+
+- Positions are always squared off before expiry (§8), never exercised, so the higher "bought & exercised" STT rate does not apply. The same exclusion covers spot: spot positions are never exercised either.
+- Spot exclusion notes: the **BSE** rates present in the source rate sheet (`docs/zerodha_charges.csv`) are unused — the engine trades NSE symbols. The **Equity Intraday** column is unused: spot trades are charged **delivery rates always** (§7b) — a same-day round trip still pays the delivery table, slightly overcharging real intraday behavior; accepted.
+- Turnover / premium = `price × quantity` at that leg's fill, where `quantity = lots × units per lot` (§7c).
+- A two-leg spread therefore incurs brokerage on 2 orders at entry and 2 at exit.
+- `cost_model_enabled` config flag can disable costs entirely for a pure signal-P&L comparison run. Defaults to **on**. With costs off, every charge is `0.0` (not `NA`) and `net_pnl = gross_pnl`.
+
+### Rounding and order
+
+Charges are computed **per order**, then each charge is summed across the trade's orders:
+
+- STT is rounded half-up to the whole rupee (`floor(x + 0.5)`).
+- Transaction, SEBI, stamp duty and futures brokerage use `round(x, 2)` on the float product.
+- GST is `round(0.18 × (brokerage + SEBI + transaction), 2)`, using the already-rounded components.
+- Options orders, in this order and whatever the direction: short leg entry (sell), hedge leg entry (buy), short leg exit (buy), hedge leg exit (sell). Futures and spot: entry then exit, buy-then-sell for LONG, sell-then-buy for SHORT.
+- `total_costs = brokerage + STT + transaction + SEBI + stamp + GST`, summed in that order. `gross_pnl` is never rounded.
+
+---
+
+## 10. Parameter Sweep
+
+Strategy parameters live in one `parameters` grid. Each key takes a single value or a list, and the engine runs **every combination** of the list values. There is no optimization or search, just full enumeration.
+
+```yaml
+parameters:
+  timeframe: [1h, 4h]
+  sma_period: [7, 14, 21]
+  atr_period: 24
+  atr_multiplier: [2.5, 3.0]
+  days_to_expiry: 14
+  hedge_strikes_away: 4
+  force_close_before_days_remain_expiry: 1
+  enable_long_sma_filter: [false, true]
+  long_sma_filter_period: [50, 200]
+  enable_short_positions: [true, false]
+```
+
+### Keys
+
+| Key | Applies to | Required |
+|---|---|---|
+| `timeframe` | all | yes |
+| `sma_period` | all | yes |
+| `atr_period` | all | yes |
+| `atr_multiplier` | all | yes |
+| `days_to_expiry` | options, futures | when any options/futures instrument is configured |
+| `force_close_before_days_remain_expiry` | options, futures | when any options/futures instrument is configured |
+| `hedge_strikes_away` | options | when any options instrument is configured |
+| `enable_long_sma_filter` | all | no, default `false` (§3) |
+| `long_sma_filter_period` | all, only when the filter is on | no, default `50` (§3) |
+| `enable_long_positions` | all | no, default `true` (§3) |
+| `enable_short_positions` | all | no, default `true` (§3) |
+
+### Expansion rules
+
+- The grid expands **per instrument**, using only the keys that apply to it. Keys that don't apply are dropped and identical combinations collapse into one run, so `hedge_strikes_away: [2, 4]` doesn't run every futures or spot test twice.
+- `long_sma_filter_period` is dropped where the filter is off: `enable_long_sma_filter: [false, true]` × `long_sma_filter_period: [50, 200]` gives 3 runs (off, on-50, on-200), not 4.
+- A combination with both `enable_long_positions` and `enable_short_positions` false could never trade, so it is dropped. `enable_long_positions: [true, false]` × `enable_short_positions: [true, false]` gives 3 runs (both, long only, short only). A grid where every combination has both directions off is rejected.
+- List values must be non-empty and contain no duplicates.
+- Every (instrument × combination) pair is one **sweep cell**, run independently with its own equity — no shared capital, no cross-instrument interaction.
+- **Every cell produces its own full trade log.** No summary-only mode.
+- `--dry-run` prints the total number of cells before anything runs. Grids multiply fast: 5 × 4 × 4 × 3 = 240 cells per instrument.
+
+### `combo_id`
+
+Deterministic, built from the cell's applicable keys in a fixed order:
+
+- options: `tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1`
+- futures: `tf4h_sma7_atr24_mult3_dte14_fcbd1`
+- spot: `tf4h_sma7_atr24_mult3`
+- filter on: `_lsma50` appended, e.g. `tf4h_sma7_atr24_mult3_lsma50`
+- one direction off: `_longonly` or `_shortonly` appended last, e.g. `tf4h_sma7_atr24_mult3_lsma50_longonly`. Both directions on adds nothing.
+
+Numbers use their shortest form (`3.0` → `3`, `2.5` → `2.5`). Two combinations that produce the same `combo_id` are rejected.
+
+---
+
+## 11. Run Configuration & Warm-up
+
+Per-run (top-level) inputs — the full list is in the Configuration Summary:
+
+- `start_date`, `end_date` — backtest window. No trades are generated before `start_date`.
+- `instrument_list` — instruments included in this run.
+- `data_lookahead` — minutes (§2).
+- `max_data_gap_minutes` — gap threshold (§4).
+- `cost_model_enabled` — §9.
+- `re_entry_mode` — §3.
+- `dynamic_position_sizing`, `margin_utilization` — §7c.
+- `parameters` — the strategy grid, §10.
+
+`starting_capital` is set **per instrument**: P&L accumulates against it for the equity curve, sizing (§7c) and return metrics. It is never shared across instruments.
+
+### Warm-up
+
+```
+warmup_candles = max(sma_period, atr_period × 3, long_sma_filter_period if the filter is on)
+```
+
+Computed **per combination** (a sweep may include `atr_period: 50` or a 200-period filter, which a fixed candle count would break). The ×3 factor accounts for ta-lib's Wilder smoothing in ATR, which is recursive and converges gradually rather than being exact after `atr_period` bars — matching warm-up length is what keeps backtest ATR values consistent with a live implementation.
+
+Warm-up candles are loaded from `cash` strictly **before** `start_date`. If insufficient history exists, log a warning and delay the first eligible signal until enough candles have accumulated, rather than aborting the run.
+
+Each sweep cell loads its own signal series, starting `warmup_candles` candles before `start_date` (or at the first available candle). Wilder ATR depends on where its series starts, so this keeps a cell's results independent of the other cells in the grid. A crossover is eligible when its candle starts on or after `start_date` and at least `warmup_candles` candles precede it in the series.
+
+---
+
+## 12. Metrics & Output (CSV)
+
+### Metrics basis
+
+- **Equity curve:** per-trade granularity, starting from `starting_capital`, accumulating net P&L.
+- **Trade return:** `net_pnl / starting_capital` with dynamic sizing off, `net_pnl / equity_at_entry` with it on (§7c).
+- **Sharpe / Sortino:** computed **per trade** — `mean(trade_returns) / stdev(trade_returns)` (Sortino using downside deviation). **Risk-free rate = 0, no annualization.**
+- **Max drawdown:** computed on the **closed-trade** equity curve. No intra-trade mark-to-market.
+- `NA` trades (unresolvable prices, §2) and `insufficient_margin` skips (§7c) are excluded from metrics and reported separately as counts.
+
+### Output structure
+
+```
+output/<run_id>/
+  run_config.csv                          ← combo_id → full parameter set, plus run-level config
+  summary.csv                             ← one row per (instrument × combo), all metrics
+  <symbol>_<instrument_type>/<cell>_<combo_id>/trades.csv
+  <symbol>_<instrument_type>/<cell>_<combo_id>/equity.csv
+```
+
+- `cell` — the cell's 1-based number in the run, zero-padded to at least 3 digits (`001_tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1/`). Cells are numbered instrument by instrument in grid order, which is also the row order of `summary.csv` and `run_config.csv`; both files carry the number in their first column, `cell`, so a summary row leads straight to its folder.
+
+- `run_id` — run timestamp.
+- Instrument folders include the type (e.g. `NIFTY_options/`), so options, futures and spot on the same symbol can run in one config. Two instrument blocks with the same `symbol` and `instrument_type` are rejected.
+- `combo_id` — deterministic, built from the cell's applicable parameters (§10), e.g. `tf4h_sma14_atr24_mult3_dte20_hedge4_fcbd1`.
+
+### `trades.csv`
+
+One row per signal (filled or skipped):
+
+- `combo_id`, `instrument`, `instrument_type`, `direction`, `entry_ts`, `exit_ts`
+- underlying `entry_price` (spot), `initial_stop`, `final_trailing_stop`
+- per-leg detail for up to two legs. `leg1_*` is the short leg of a spread, or the only leg of a futures or spot trade; `leg2_*` is the hedge leg (options only, `NA` otherwise). Each leg has `side` (buy/sell), `option_type`, `strike`, `expiry`, entry price and exit price (`NA` where a field doesn't apply, e.g. `strike` for futures)
+- `lots`, `quantity` (`lots × units per lot`), `margin_required`, `equity_at_entry` (§7c)
+- `gross_pnl`, cost breakdown (brokerage, STT, transaction, SEBI, stamp duty, GST), `total_costs`, `net_pnl`
+- `exit_reason` — `trailing_stop` or `force_close` for a closed trade; `no_data_entry`, `no_data_exit` or `insufficient_margin` for a skip (§2, §7c)
+- A spot position still open at the end of data gets no row (§8); it is counted in the summary's `open_at_end`.
+
+Rendering: `NA` for a missing value, `true`/`false` for booleans, ISO timestamps (`2021-03-04T09:15:00`), and Python `repr` for floats. Rows are in entry order.
+- `data_gap_count`, `total_gap_minutes`
+- `NA` in price/P&L fields where a leg could not be resolved or the signal was skipped
+
+### `equity.csv`
+
+Cumulative capital after each closed trade, for that combo/instrument.
+
+### `summary.csv`
+
+One row per (instrument × combo), starting with its `cell` number: total trades (trade rows), filled trades, `NA` trades (`no_data_entry` + `no_data_exit`), `insufficient_margin` skips, `open_at_end`, long/short signals ignored because the direction is disabled, highest `margin_required` (the most capital any one trade needed), win rate, total net P&L, total costs, max drawdown, Sharpe, Sortino, average trade P&L, average holding period, followed by the drawdown-episode columns: the top-8 drawdown percentages `drawdown_1_pct` through `drawdown_8_pct` (deepest first, `0.0`-padded when fewer than eight episodes), the average drawdown percentage `average_drawdown_pct`, and the maximum and average drawdown duration in hours `max_drawdown_duration_hours` / `avg_drawdown_duration_hours`.
+
+#### Drawdown episode semantics
+
+The eleven drawdown-episode columns segment the same **closed-trade** equity curve as the absolute max drawdown (see Metrics basis above):
+
+- An episode runs from an equity peak until equity recovers to at least that peak. Exact equality closes the episode, and a later dip from the same (never re-advanced) peak opens a fresh episode; peaks advance only on a strict new high.
+- Each episode's depth percentage divides by that episode's own peak — `(peak - trough) / peak × 100` — not by `starting_capital` and not by the absolute-maximum episode's peak. The top-8 list ranks episodes by this percentage, deepest first, padded with `0.0` when fewer than eight episodes exist.
+- The terminal unrecovered episode (the curve ends below its running peak) participates fully: its depth counts in the top-8 and in the average. Its duration — peak to the last observed equity point — is a lower bound (at least this long), not an exact recovery time.
+- When the peak is the seed row (no trade exit observed at the peak yet), duration is measured from the first trade-exit timestamp.
+- Cells with zero episodes render `0.0` in all eleven columns, never `NA` — "no drawdown observed" is a fact, not a missing value.
+- The average drawdown percentage covers all episodes; every well-formed episode has depth greater than zero by construction (an episode only opens when equity dips below its peak), so the average excludes nothing.
+- Durations are calendar hours, on the same basis as average holding period.
+
+---
+
+## 13. Out of Scope
+
+- Optimization or search algorithms over parameters — the grid (§10) is plain full enumeration.
+- Per-instrument parameter grids — one grid applies to every instrument.
+- Portfolio-level / shared-capital backtesting across instruments.
+- Margin calls and mark-to-market margin checks during a trade, and exchange SPAN margin files — margin is the §7c approximation, checked at entry only.
+- Slippage modeling — `close`-price fills only.
+- Partial fills, leg-failure simulation, order retries — not meaningful in a price replay.
+- Live execution, broker/data-provider integration, Telegram notifications, crash recovery / state persistence.
+- Daily trade caps and max-daily-loss / circuit breakers.
+- `vix_close`, `oi`, `implied_future`.
+
+---
+
+## Configuration Summary
+
+### Top-level
+
+| Key | Example | Required | Purpose |
+|---|---|---|---|
+| `database_path` | `/…/market_data.duckdb` | yes | DuckDB file, opened read-only |
+| `start_date` / `end_date` | `2021-01-01` | yes | Backtest window (2020 onward with options/futures; spot-only runs may start from 2015 — §2) |
+| `data_lookahead` | `0`, `1`, `5` | yes | Minutes to look ahead for a derivative price before skipping (§2); unused for spot fills |
+| `max_data_gap_minutes` | `15` | yes | Threshold for treating missing 5m bars as a gap (§4) |
+| `cost_model_enabled` | `true` | yes | Toggle transaction cost simulation (§9) |
+| `re_entry_mode` | `strict_reset` | no, default `strict_reset` | Re-entry rule after an exit: `strict_reset` or `immediate` (§3) |
+| `dynamic_position_sizing` | `false` | no, default `false` | Size lots from equity, with a margin check (§7c) |
+| `margin_utilization` | `0.8` | when dynamic sizing is on | Share of equity usable as margin, 0 < x ≤ 1 (§7c); ignored when sizing is off |
+| `workers` | `4` | no, default `1` | Parallel sweep workers |
+| `instrument_list` | — | yes | Instruments included in this run |
+| `parameters` | — | yes | Strategy parameter grid (§10) |
+
+### Per instrument
+
+| Key | Example | Applies to | Required | Purpose |
+|---|---|---|---|---|
+| `symbol` | `NIFTY` | all | yes | Matches `symbol` in the database |
+| `instrument_type` | `options` | all | yes | `options` / `futures` / `spot`: the execution vehicle |
+| `starting_capital` | `300000` | all | yes | Capital base for equity, sizing and returns |
+| `lot_size` | `1` | all | yes | Lots per trade when dynamic sizing is off (shares, for spot) |
+| `contract_multiplier` | `65` | options, futures | yes | Units per lot |
+| `margin_pct` | `0.12` | futures | yes | Margin as a share of contract value (§7c) |
+| `max_lots` | `10` | all | no, no cap | Lot cap when dynamic sizing is on |
+
+Strategy parameters (`timeframe`, the SMA/ATR settings, the expiry settings, the SMA filter and the direction switches) are **not** instrument keys. They live in the `parameters` grid (§10).
+
+### Validation
+
+- Unknown keys are rejected everywhere.
+- An instrument key that doesn't apply to the block's type (e.g. `contract_multiplier` on a spot block) is rejected.
+- Grid keys that no configured instrument uses are ignored (§10), so switching instrument types doesn't force config edits.
+- Config validation (pydantic) reports every problem at once, never just the first, and the run exits with code 2.
+
+### Example
+
+```yaml
+database_path: /Volumes/micron1TB/options_data/duckDB/market_data.duckdb
+start_date: 2021-01-01
+end_date: 2025-12-31
+data_lookahead: 1
+max_data_gap_minutes: 15
+cost_model_enabled: true
+dynamic_position_sizing: true
+margin_utilization: 0.8
+
+instrument_list:
+  - symbol: NIFTY
+    instrument_type: options
+    starting_capital: 300000
+    lot_size: 1
+    contract_multiplier: 65
+  - symbol: NIFTY
+    instrument_type: futures
+    starting_capital: 500000
+    lot_size: 1
+    contract_multiplier: 65
+    margin_pct: 0.12
+    max_lots: 10
+
+parameters:
+  timeframe: [1h, 4h]
+  sma_period: [7, 14]
+  atr_period: 24
+  atr_multiplier: 3.0
+  days_to_expiry: 14
+  hedge_strikes_away: 4
+  force_close_before_days_remain_expiry: 1
+  enable_long_sma_filter: [false, true]
+  long_sma_filter_period: 50
+```
+
+This runs 2 timeframes × 2 SMA periods × 2 filter settings = 8 cells per instrument, 16 in total.
+
+---
+
+## Changes from the original engine
+
+v1 matches the original engine (`backtesting-sma`) except for:
+
+1. **Position sizing and margin (§7c)** — new. With `dynamic_position_sizing: false` (the default), options and futures size exactly as before (`lot_size × contract_multiplier`).
+2. **Spot sizing (§7b)** — the old all-in rule `floor(starting_capital / entry_price)` and its `insufficient_capital` skip are gone. Spot trades a fixed `lot_size` shares with sizing off, or sizes from equity (§7c) with it on.
+3. **SMA trend filter (§3)** — new, off by default.
+4. **Parameter grid (§10)** — replaces the explicit `parameter_combinations` list. `timeframe`, every strategy key and the direction switches (`enable_long_positions` / `enable_short_positions`) moved out of the instrument block into the grid.
+5. **Output (§12)** — instrument folders include the type (`NIFTY_options/`); `combo_id` includes the timeframe; trade legs use `leg1_*` / `leg2_*` columns; new `lots`, `margin_required` and `equity_at_entry` columns and new summary columns.
+6. **Config validation** — pydantic replaces the hand-written validator; still reports every problem at once, exit code 2.
+7. **Re-entry timing fix (§3)** — the original only looked for a new signal when a signal candle completed. In `immediate` mode, after an exit on a day's last bar, a cross on that day's final candle was noticed hours into the next day but stamped with that day's 09:15 entry, skipping the 5m checks in between and leaving the entry candle out of the trailing stop. v1 picks the next signal straight after every exit, so the entry opens on its real entry bar. `strict_reset` can't trigger this and is unaffected.
+8. **Warm-up per cell (§11)** — the original started every combo's signal series at the largest warm-up of all combos on that timeframe, so a combo's ATR depended on the rest of the grid. v1 starts each cell's series at its own warm-up.
+9. **`no_data_exit` label (§12)** — the original wrote `trailing_stop`/`force_close` in `exit_reason` on exit-side skips; v1 writes `no_data_exit`. `combo_id` numbers use the shortest form (`3`, `2.5`) rather than 6 significant digits.
+
+**Checking v1 against the original:** with sizing off, the filter off, `strict_reset` and the same parameters, options and futures trade logs must match the original trade for trade — same entries, exits, prices, P&L and costs. Run the original with one combo per config (change 8). Spot is excluded because its sizing changed.

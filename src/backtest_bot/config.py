@@ -1,0 +1,435 @@
+"""Config loading: strict YAML, pydantic validation, parameter-grid expansion.
+
+Spec: §10 (grid), §11 (run config), Configuration Summary.
+Every problem is collected and reported at once; the CLI exits 2 on ConfigError.
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+from dataclasses import dataclass, replace
+from datetime import date
+from pathlib import Path
+from typing import Annotated, Literal, Union
+
+import yaml
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+TIMEFRAMES = ("1h", "2h", "4h", "1d")
+InstrumentType = Literal["options", "futures", "spot"]
+
+
+class ConfigError(Exception):
+    """A user-facing configuration problem (exit code 2). Holds every problem found."""
+
+    def __init__(self, problems: list[str] | str, source: str | None = None):
+        self.problems = [problems] if isinstance(problems, str) else list(problems)
+        self.source = source
+        super().__init__(self.render())
+
+    def render(self) -> str:
+        where = f" in {self.source}" if self.source else ""
+        lines = [f"Config validation failed — {len(self.problems)} problem(s){where}:"]
+        lines += [f"  {i}. {p}" for i, p in enumerate(self.problems, 1)]
+        return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Strict YAML (duplicate keys rejected; empty / non-mapping root rejected)
+# ---------------------------------------------------------------------------
+
+class _StrictLoader(yaml.SafeLoader):
+    pass
+
+
+def _no_duplicate_keys(loader, node, deep=False):
+    mapping = {}
+    for k_node, v_node in node.value:
+        key = loader.construct_object(k_node, deep=deep)
+        try:
+            duplicate = key in mapping
+        except TypeError:
+            raise ConfigError(f"unhashable mapping key {key!r}") from None
+        if duplicate:
+            raise ConfigError(f"duplicate key {key!r}")
+        mapping[key] = loader.construct_object(v_node, deep=deep)
+    return mapping
+
+
+_StrictLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_duplicate_keys)
+
+
+def load_yaml(path: str | Path) -> dict:
+    path = Path(path)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"not valid UTF-8 text ({e})", str(path)) from e
+    except OSError as e:
+        raise ConfigError(f"cannot read config file: {e.strerror or e}", str(path)) from e
+    try:
+        data = yaml.load(text, Loader=_StrictLoader)
+    except ConfigError as e:
+        raise ConfigError(e.problems, str(path)) from None
+    except yaml.YAMLError as e:
+        raise ConfigError(f"malformed YAML: {e}", str(path)) from e
+    if data is None:
+        raise ConfigError("config file is empty", str(path))
+    if not isinstance(data, dict):
+        raise ConfigError(
+            f"config root must be a mapping, got {type(data).__name__}", str(path))
+    return data
+
+
+# ---------------------------------------------------------------------------
+# Pydantic models
+# ---------------------------------------------------------------------------
+
+_STRICT = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False, frozen=True)
+
+PosInt = Annotated[int, Field(gt=0)]
+NonNegInt = Annotated[int, Field(ge=0)]
+PosFloat = Annotated[float, Field(gt=0)]
+Fraction = Annotated[float, Field(gt=0, le=1)]
+Timeframe = Literal["1h", "2h", "4h", "1d"]
+
+
+class _InstrumentBase(BaseModel):
+    model_config = _STRICT
+
+    symbol: str
+    starting_capital: PosFloat
+    lot_size: PosInt
+    max_lots: PosInt | None = None
+
+    @field_validator("symbol")
+    @classmethod
+    def _symbol_ok(cls, v: str) -> str:
+        if not v or v != v.strip():
+            raise ValueError("must be non-empty with no surrounding whitespace")
+        if "/" in v or v in (".", ".."):
+            raise ValueError("must not contain '/' or be '.'/'..'")
+        return v
+
+    @property
+    def folder(self) -> str:
+        return f"{self.symbol}_{self.instrument_type}"
+
+
+class OptionsInstrument(_InstrumentBase):
+    instrument_type: Literal["options"]
+    contract_multiplier: PosInt
+
+
+class FuturesInstrument(_InstrumentBase):
+    instrument_type: Literal["futures"]
+    contract_multiplier: PosInt
+    margin_pct: Fraction
+
+
+class SpotInstrument(_InstrumentBase):
+    instrument_type: Literal["spot"]
+
+
+Instrument = Annotated[
+    Union[OptionsInstrument, FuturesInstrument, SpotInstrument],
+    Field(discriminator="instrument_type"),
+]
+
+
+def _grid(t):
+    """A grid key: one value or a non-empty list of values."""
+    return t | list[t]
+
+
+class Parameters(BaseModel):
+    """The §10 strategy grid as written in the config (scalars or lists)."""
+
+    model_config = _STRICT
+
+    timeframe: _grid(Timeframe)
+    sma_period: _grid(PosInt)
+    atr_period: _grid(PosInt)
+    atr_multiplier: _grid(PosFloat)
+    days_to_expiry: _grid(NonNegInt) | None = None
+    force_close_before_days_remain_expiry: _grid(NonNegInt) | None = None
+    hedge_strikes_away: _grid(PosInt) | None = None
+    enable_long_sma_filter: _grid(bool) = False
+    long_sma_filter_period: _grid(PosInt) = 50
+    enable_long_positions: _grid(bool) = True
+    enable_short_positions: _grid(bool) = True
+
+    @field_validator("*", mode="after")
+    @classmethod
+    def _list_rules(cls, v):
+        if isinstance(v, list):
+            if not v:
+                raise ValueError("list must be non-empty")
+            seen = []
+            for x in v:
+                # 3 and 3.0 are duplicates; True and 1 never mix (bools are strict).
+                if any(x == y and isinstance(x, bool) == isinstance(y, bool)
+                       for y in seen):
+                    raise ValueError(f"duplicate value {x!r}")
+                seen.append(x)
+        return v
+
+    def values(self, key: str) -> list:
+        v = getattr(self, key)
+        return list(v) if isinstance(v, list) else [v]
+
+
+class RunConfig(BaseModel):
+    model_config = _STRICT
+
+    database_path: str
+    start_date: date
+    end_date: date
+    data_lookahead: NonNegInt
+    max_data_gap_minutes: NonNegInt
+    cost_model_enabled: bool
+    re_entry_mode: Literal["strict_reset", "immediate"] = "strict_reset"
+    dynamic_position_sizing: bool = False
+    margin_utilization: Fraction | None = None
+    workers: PosInt = 1
+    instrument_list: Annotated[list[Instrument], Field(min_length=1)]
+    parameters: Parameters
+
+    @field_validator("start_date", "end_date", mode="before")
+    @classmethod
+    def _plain_date(cls, v):
+        # YAML gives datetime for "2021-01-01 09:15"; only plain dates are valid.
+        if not (isinstance(v, date) and type(v) is date):
+            raise ValueError("must be a plain date like 2021-01-01")
+        return v
+
+    @model_validator(mode="after")
+    def _cross_field(self):
+        problems = []
+        if self.start_date >= self.end_date:
+            problems.append("start_date must be before end_date")
+        if self.dynamic_position_sizing and self.margin_utilization is None:
+            problems.append(
+                "margin_utilization is required when dynamic_position_sizing is true")
+        types = {i.instrument_type for i in self.instrument_list}
+        p = self.parameters
+        if types & {"options", "futures"}:
+            for key in ("days_to_expiry", "force_close_before_days_remain_expiry"):
+                if getattr(p, key) is None:
+                    problems.append(
+                        f"parameters.{key} is required when an options or futures "
+                        "instrument is configured")
+        if "options" in types and p.hedge_strikes_away is None:
+            problems.append(
+                "parameters.hedge_strikes_away is required when an options "
+                "instrument is configured")
+        seen = set()
+        for i in self.instrument_list:
+            k = (i.symbol, i.instrument_type)
+            if k in seen:
+                problems.append(
+                    f"duplicate instrument {i.symbol} / {i.instrument_type}: each "
+                    "(symbol, instrument_type) may appear once")
+            seen.add(k)
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
+
+
+# ---------------------------------------------------------------------------
+# Grid expansion
+# ---------------------------------------------------------------------------
+
+# Fixed key order: the expansion order and the combo_id order.
+_GRID_KEYS = ("timeframe", "sma_period", "atr_period", "atr_multiplier",
+              "days_to_expiry", "hedge_strikes_away",
+              "force_close_before_days_remain_expiry",
+              "enable_long_sma_filter", "long_sma_filter_period",
+              "enable_long_positions", "enable_short_positions")
+
+_APPLIES = {
+    "options": set(_GRID_KEYS),
+    "futures": set(_GRID_KEYS) - {"hedge_strikes_away"},
+    "spot": set(_GRID_KEYS) - {"days_to_expiry", "hedge_strikes_away",
+                               "force_close_before_days_remain_expiry"},
+}
+
+
+def fmt_num(x) -> str:
+    """Shortest number form for combo_id: 3.0 → '3', 2.5 → '2.5'."""
+    if isinstance(x, float):
+        if math.isfinite(x) and x.is_integer() and abs(x) < 1e16:
+            return str(int(x))
+        return repr(x)
+    return str(x)
+
+
+@dataclass(frozen=True)
+class Params:
+    """One combination of strategy parameters for one instrument type."""
+
+    timeframe: str
+    sma_period: int
+    atr_period: int
+    atr_multiplier: float
+    days_to_expiry: int | None = None
+    hedge_strikes_away: int | None = None
+    force_close_before_days_remain_expiry: int | None = None
+    enable_long_sma_filter: bool = False
+    long_sma_filter_period: int | None = None
+    enable_long_positions: bool = True
+    enable_short_positions: bool = True
+
+    @property
+    def warmup_candles(self) -> int:
+        need = max(self.sma_period, self.atr_period * 3)
+        if self.enable_long_sma_filter:
+            need = max(need, self.long_sma_filter_period)
+        return need
+
+    @property
+    def combo_id(self) -> str:
+        parts = [f"tf{self.timeframe}", f"sma{self.sma_period}",
+                 f"atr{self.atr_period}", f"mult{fmt_num(self.atr_multiplier)}"]
+        if self.days_to_expiry is not None:
+            parts.append(f"dte{self.days_to_expiry}")
+        if self.hedge_strikes_away is not None:
+            parts.append(f"hedge{self.hedge_strikes_away}")
+        if self.force_close_before_days_remain_expiry is not None:
+            parts.append(f"fcbd{self.force_close_before_days_remain_expiry}")
+        if self.enable_long_sma_filter:
+            parts.append(f"lsma{self.long_sma_filter_period}")
+        if not self.enable_short_positions:
+            parts.append("longonly")
+        elif not self.enable_long_positions:
+            parts.append("shortonly")
+        return "_".join(parts)
+
+
+@dataclass(frozen=True)
+class Cell:
+    """One sweep cell: an instrument and one parameter combination."""
+
+    instrument: OptionsInstrument | FuturesInstrument | SpotInstrument
+    params: Params
+    number: int = 0   # 1-based position in the run; summary.csv's `cell` column
+    total: int = 0    # cells in the run (sets the zero-padding width)
+
+    @property
+    def combo_id(self) -> str:
+        return self.params.combo_id
+
+    @property
+    def folder_name(self) -> str:
+        """`001_<combo_id>`: the cell number first, so a summary row is easy to find."""
+        width = max(3, len(str(self.total)))
+        return f"{self.number:0{width}d}_{self.combo_id}"
+
+    @property
+    def label(self) -> str:
+        return f"{self.instrument.folder}/{self.folder_name}"
+
+
+def expand_grid(cfg: RunConfig) -> list[Cell]:
+    """Every (instrument × applicable combination), instrument-major, deterministic."""
+    cells: list[Cell] = []
+    problems: list[str] = []
+    for inst in cfg.instrument_list:
+        applies = _APPLIES[inst.instrument_type]
+        keys = [k for k in _GRID_KEYS if k in applies]
+        value_lists = [cfg.parameters.values(k) for k in keys]
+        seen: dict[Params, None] = {}
+        for combo in itertools.product(*value_lists):
+            kv = dict(zip(keys, combo))
+            if not (kv["enable_long_positions"] or kv["enable_short_positions"]):
+                continue  # both directions off: could never trade
+            if not kv["enable_long_sma_filter"]:
+                kv["long_sma_filter_period"] = None
+            kv["atr_multiplier"] = float(kv["atr_multiplier"])
+            seen.setdefault(Params(**kv), None)
+        if not seen:
+            problems.append(
+                f"{inst.folder}: every combination has both enable_long_positions and "
+                "enable_short_positions false, so nothing can trade")
+        ids: dict[str, Params] = {}
+        for params in seen:
+            cid = params.combo_id
+            if cid in ids:
+                problems.append(
+                    f"{inst.folder}: two combinations produce combo_id {cid!r}")
+                continue
+            ids[cid] = params
+            cells.append(Cell(inst, params))
+    if problems:
+        raise ConfigError(problems)
+    return [replace(c, number=n, total=len(cells)) for n, c in enumerate(cells, 1)]
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def _clean_loc(loc: tuple) -> str:
+    """Drop pydantic's union-branch tags so locations read like config paths."""
+    out = ""
+    for i, part in enumerate(loc):
+        if isinstance(part, int):
+            out += f"[{part}]"
+            continue
+        if ("[" in part or part.startswith("constrained-") or part.startswith("function-")
+                or part in ("int", "float", "bool", "str")):
+            continue
+        if i > 0 and isinstance(loc[i - 1], int) and part in ("options", "futures", "spot"):
+            continue  # discriminator tag of instrument_list[i]
+        out += f".{part}" if out else part
+    return out
+
+
+def _format_validation_error(e: ValidationError) -> list[str]:
+    problems = []
+    errors = e.errors()
+    locs_with_other = {_clean_loc(err["loc"]) for err in errors
+                       if err["msg"] != "Input should be a valid list"}
+    for err in errors:
+        loc = _clean_loc(err["loc"])
+        msg = err["msg"]
+        if msg == "Input should be a valid list" and loc in locs_with_other:
+            continue  # the scalar branch already explains it
+        if err["type"] == "extra_forbidden":
+            msg = "unknown key (or a key that doesn't apply to this instrument_type)"
+        elif err["type"] == "missing":
+            msg = "required key is missing"
+        if msg.startswith("Value error, "):
+            msg = msg[len("Value error, "):]
+        if ";" in msg and not loc:
+            problems.extend(m.strip() for m in msg.split(";"))
+        else:
+            problems.append(f"{loc}: {msg}" if loc else msg)
+    # Union branches repeat the same location; keep the first message per loc+msg.
+    return list(dict.fromkeys(problems))
+
+
+def parse_config(data: dict, source: str | None = None) -> RunConfig:
+    try:
+        return RunConfig.model_validate(data)
+    except ValidationError as e:
+        raise ConfigError(_format_validation_error(e), source) from None
+
+
+def load_config(path: str | Path) -> tuple[RunConfig, list[Cell]]:
+    data = load_yaml(path)
+    cfg = parse_config(data, str(path))
+    try:
+        cells = expand_grid(cfg)
+    except ConfigError as e:
+        raise ConfigError(e.problems, str(path)) from None
+    return cfg, cells

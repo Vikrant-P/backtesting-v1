@@ -1,0 +1,102 @@
+# Example v1 config — every key the engine accepts is shown below.
+# Keys marked (optional) can be left out; the default is shown in brackets.
+# Full reference: docs/CONFIGURATION.md
+
+# ---------------------------------------------------------------------------
+# Run settings
+# ---------------------------------------------------------------------------
+
+database_path: /Volumes/micron1TB/options_data/duckDB/market_data.duckdb   # opened read-only
+
+start_date: 2021-01-01        # backtest window; plain dates, start before end
+end_date: 2025-12-31          # the end date's candles are included
+
+data_lookahead: 1             # minutes to look forward for an option/futures price before
+                              # skipping the trade; >= 1 needed on this data (derivative
+                              # minute rows start at 09:16, cash candles at 09:15)
+max_data_gap_minutes: 15      # a same-day jump between 5m bars larger than this is a gap
+cost_model_enabled: true      # Zerodha brokerage, STT, transaction, SEBI, stamp duty, GST
+
+re_entry_mode: strict_reset   # (optional) [strict_reset] or immediate
+                              #   strict_reset: after an exit, price must close back across
+                              #                 the trigger line before a new cross can enter
+                              #   immediate:    the next cross after the exit enters
+
+dynamic_position_sizing: true # (optional) [false]
+                              #   false: trade a fixed lot_size every time, no margin check
+                              #   true:  lots = floor(equity × margin_utilization / margin per lot),
+                              #          capped at max_lots; 0 lots → skipped (insufficient_margin)
+margin_utilization: 0.8       # share of equity usable as margin, 0 < x <= 1
+                              # (required when dynamic_position_sizing is true, ignored otherwise)
+
+workers: 4                    # (optional) [1] parallel sweep threads
+
+# ---------------------------------------------------------------------------
+# Instruments — each (symbol, instrument_type) pair may appear once
+# ---------------------------------------------------------------------------
+
+instrument_list:
+#  - symbol: NIFTY
+#    instrument_type: options          # bull put spread on LONG, bear call spread on SHORT
+#    starting_capital: 70          # capital base for equity, sizing and returns
+#    lot_size: 1                       # lots per trade when dynamic sizing is off
+#    contract_multiplier: 65           # units per lot (use the lot size for the tested period)
+#    max_lots: 1                      # (optional) [no cap] lot cap when dynamic sizing is on
+
+  - symbol: NIFTY
+    instrument_type: futures
+    starting_capital: 220000
+    lot_size: 1
+    contract_multiplier: 65
+    margin_pct: 0.12                  # futures only: margin as a share of contract value
+    max_lots: 10                      # (optional) [no cap]
+
+  # Spot trades the underlying itself (one lot = one share, margin = full price).
+  # It takes no contract_multiplier or margin_pct. Uncomment to add it to the run.
+  # - symbol: NIFTY
+  #   instrument_type: spot
+  #   starting_capital: 100000
+  #   lot_size: 10                    # shares per trade when dynamic sizing is off
+  #   max_lots: 50                    # (optional) [no cap]
+
+# ---------------------------------------------------------------------------
+# Strategy grid — one value or a list per key; every combination is run.
+# Each instrument uses only the keys that apply to its type.
+# ---------------------------------------------------------------------------
+
+parameters:
+#  timeframe: [1h, 4h]                       # signal timeframe: 1h, 2h, 4h or 1d
+#  sma_period: [7, 14]
+#  atr_period: 24
+#  atr_multiplier: [1.5,2.0,2.5,3.0]                      # trailing stop distance = ATR × this
+#  days_to_expiry: 8                        # options, futures: nearest expiry at least this many
+#                                            # calendar days after entry
+#  force_close_before_days_remain_expiry: 1  # options, futures: force-close this many calendar
+#                                            # days before expiry
+#  hedge_strikes_away: [2,4]                     # options: hedge leg this many listed strikes from ATM
+#  enable_long_sma_filter: [false, true]     # (optional) [false] require close beyond both SMAs
+#  long_sma_filter_period: 50                # (optional) [50] used only where the filter is on
+#  enable_long_positions: true               # (optional) [true] allow LONG entries
+#  enable_short_positions: [true,false]              # (optional) [true] allow SHORT entries
+#                                            #   e.g. [true, false] compares long+short with
+#                                            #   long-only; a combination with both false is skipped
+
+
+  timeframe: [ 1h ]                       # signal timeframe: 1h, 2h, 4h or 1d
+  sma_period: [ 7 ]
+  atr_period: 24
+  atr_multiplier: [ 1.5 ]                      # trailing stop distance = ATR × this
+  days_to_expiry: 8                        # options, futures: nearest expiry at least this many
+  # calendar days after entry
+  force_close_before_days_remain_expiry: 1  # options, futures: force-close this many calendar
+  # days before expiry
+  hedge_strikes_away: [ 2]                     # options: hedge leg this many listed strikes from ATM
+  enable_long_sma_filter: [ false ]     # (optional) [false] require close beyond both SMAs
+  long_sma_filter_period: 50                # (optional) [50] used only where the filter is on
+  enable_long_positions: true               # (optional) [true] allow LONG entries
+  enable_short_positions: [ true ]              # (optional) [true] allow SHORT entries
+  #   e.g. [true, false] compares long+short with
+  #   long-only; a combination with both false is skipped
+
+# This grid runs 2 timeframes × 2 SMA periods × 2 filter settings = 8 cells per instrument,
+# 16 in total.

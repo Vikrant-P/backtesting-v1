@@ -1,0 +1,70 @@
+# Architecture
+
+The bot replays an SMA-crossover strategy over historical NSE data in DuckDB and simulates trades on options spreads, futures or the underlying itself. It is a deterministic batch program: a YAML config goes in through `backtest-bot run`, and a tree of CSV files comes out. The strategy rules live in [backtest-bot-spec.md](backtest-bot-spec.md); this page explains how the code is organised.
+
+**The rule that shapes everything:** every decision (SMA, ATR, trailing stop, entry, exit) comes from the underlying's `cash` candles. Option and futures prices are only read to record fills and compute P&L.
+
+## Modules
+
+All code is in `src/backtest_bot/`, one flat package.
+
+| Module | Job |
+|---|---|
+| `cli.py` | `backtest-bot run CONFIG [--dry-run] [--output-dir DIR]`. Loads the config, validates the data, runs the sweep and writes the output. Exit codes: 0 success, 2 config or data problem, 1 runtime failure |
+| `config.py` | Strict YAML loading (duplicate keys rejected), pydantic models, grid expansion into `Cell`s, `combo_id` |
+| `data.py` | Every SQL query. Read-only connection, candle loading, expiry selection, `data_lookahead` price lookups, option anchor and strikes |
+| `validation.py` | Startup coverage checks for every instrument and timeframe, collected into one error. Warm-up shortage warnings |
+| `indicators.py` | ta-lib SMA, filter SMA and ATR. Builds the long and short trigger lines |
+| `signals.py` | `detect_crosses` (pure) and `SignalBook`, which owns eligibility, direction gating and re-entry arming for one cell |
+| `instruments.py` | One vehicle class per type: `OptionsVehicle`, `FuturesVehicle`, `SpotVehicle`. Each resolves entry and exit fills and knows its margin per lot, gross P&L and chargeable orders |
+| `account.py` | `Account` (equity from realised P&L, with the look-ahead guard) and `size_lots` |
+| `costs.py` | Zerodha charges, per order, with the exact rounding rules |
+| `engine.py` | `run_cell`: the chronological loop for one sweep cell |
+| `metrics.py` | Equity curve, drawdowns and the summary row |
+| `report.py` | CSV rendering and writing |
+| `sweep.py` | Loads shared data and runs the cells, in parallel threads when `workers > 1` |
+
+## Data flow
+
+```mermaid
+graph LR
+    YAML[config.yaml] --> CFG[config.py<br/>RunConfig + cells]
+    CFG --> VAL[validation.py]
+    DB[(DuckDB<br/>read-only)] --> VAL
+    DB --> SWEEP[sweep.py<br/>candles per symbol+tf,<br/>5m bars per symbol]
+    CFG --> SWEEP
+    SWEEP --> ENGINE[engine.run_cell<br/>per cell]
+    ENGINE --> SIG[signals.SignalBook]
+    ENGINE --> VEH[instruments vehicle]
+    VEH --> DB
+    ENGINE --> ACC[account + costs]
+    ENGINE --> MET[metrics]
+    MET --> REP[report.py]
+    REP --> OUT[(output/run_id/)]
+```
+
+## The engine loop
+
+`engine.run_cell` makes one pass over the cell's 5m bars. For each bar:
+
+1. **Ratchet.** Apply every signal candle that has completed by this bar's close: update the highest high or lowest low and tighten the stop. This happens before the bar is checked.
+2. **Open.** If a signal is pending and its entry candle has started, resolve the entry fill and size the position. If the fill can't be resolved, or sizing gives zero lots, record a skip and pick the next signal.
+3. **Check.** With a position open, run exactly one check: force-close, first bar of the day (open only), gap (open only), or the close.
+4. **Settle.** On an exit, resolve the exit fill, compute P&L and costs, record the result on the account and pick the next signal straight away.
+
+Trades settle inside the loop, so the account always knows its realised equity at the next entry. That is what dynamic sizing needs.
+
+`SignalBook.next_signal()` returns the first eligible cross whose entry candle starts after the last exit or skip. It applies warm-up, the window start, `strict_reset` arming and direction gating.
+
+## Look-ahead guarantees
+
+- Entry decisions read SMA, filter SMA and ATR at the **crossover** candle. The entry candle supplies only its open (`Signal` holds these frozen values).
+- A signal candle feeds the trailing stop only once it has completed, measured on the 5m clock.
+- An exit price found by looking forward (`data_lookahead`) counts towards equity only for entries at or after its matched minute (`Account.equity_at`).
+- Each cell's indicator series starts at its own warm-up, so a cell's results never depend on other cells in the grid.
+
+`tests/test_engine.py` checks the first and last of these directly.
+
+## Parallelism
+
+`sweep.py` loads signal candles once per (symbol, timeframe), using the largest warm-up in that group, then trims them per cell with `data.slice_warmup`. It loads 5m bars once per symbol. With `workers > 1` the cells run on a thread pool. Each thread gets its own DuckDB cursor, and results come back in cell order, so the output is byte-identical for any worker count.

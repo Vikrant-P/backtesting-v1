@@ -1,0 +1,7 @@
+Charges	Equity Delivery	Equity Intraday	F&O – Futures	F&O – Options
+Brokerage	10	0.03% or ₹20/executed order, whichever is lower	0.03% or ₹20/executed order, whichever is lower	Flat ₹20 per executed order
+STT/CTT	0.1% on buy & sell	0.025% on sell side	0.05% on sell side	0.15% of intrinsic value on options that are bought and exercised; 0.15% on sell side (on premium)
+Transaction charges	NSE: 0.00307%; BSE: 0.00375%	NSE: 0.00307%; BSE: 0.00375%	NSE: 0.00183%; BSE: 0	NSE: 0.03553% (on premium); BSE: 0.0325% (on premium)
+GST	18% on (brokerage + SEBI charges + transaction charges)	18% on (brokerage + SEBI charges + transaction charges)	18% on (brokerage + SEBI charges + transaction charges)	18% on (brokerage + SEBI charges + transaction charges)
+SEBI charges	₹10 / crore	₹10 / crore	₹10 / crore	₹10 / crore
+Stamp charges	0.015% or ₹1,500 / crore on buy side	0.003% or ₹300 / crore on buy side	0.002% or ₹200 / crore on buy side	0.003% or ₹300 / crore on buy side

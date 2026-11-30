@@ -1,0 +1,207 @@
+"""Execution vehicles (spec §6, §7, §7b, §7c): how each instrument type fills,
+how much margin one lot needs, and its gross P&L and chargeable orders.
+
+The underlying's spot price decides everything; these classes only read
+derivative prices to record fills.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime
+
+from backtest_bot import data
+from backtest_bot.config import Cell
+from backtest_bot.costs import BUY, SELL
+from backtest_bot.signals import LONG, SHORT, Signal
+
+
+@dataclass
+class Leg:
+    side: str                    # side at entry: "buy" or "sell"
+    entry_price: float
+    option_type: str | None = None
+    strike: float | None = None
+    expiry: date | None = None
+    exit_price: float | None = None
+
+
+@dataclass
+class EntryFill:
+    legs: list[Leg]              # legs[0]: short leg / only leg; legs[1]: hedge leg
+    expiry: date | None
+    margin_per_lot: float
+    units_per_lot: int
+
+
+@dataclass
+class ExitFill:
+    prices: list[float]          # per leg, same order as EntryFill.legs
+    fill_ts: datetime            # latest matched minute (equity look-ahead guard)
+
+
+@dataclass
+class ExitMiss:
+    partial_prices: list[float | None] = field(default_factory=list)
+
+
+def _entry_side(direction: str) -> str:
+    return BUY if direction == LONG else SELL
+
+
+def _flip(side: str) -> str:
+    return SELL if side == BUY else BUY
+
+
+class Vehicle:
+    instrument_type: str
+
+    def __init__(self, cell: Cell, con, lookahead: int):
+        self.cell = cell
+        self.inst = cell.instrument
+        self.params = cell.params
+        self.con = con
+        self.lookahead = lookahead
+
+    def resolve_entry(self, sig: Signal) -> EntryFill | None:
+        raise NotImplementedError
+
+    def resolve_exit(self, fill: EntryFill, direction: str, exit_ts: datetime,
+                     exit_underlying: float) -> ExitFill | ExitMiss:
+        raise NotImplementedError
+
+    def gross_pnl(self, direction: str, fill: EntryFill, prices: list[float],
+                  quantity: int) -> float:
+        # futures and spot: one leg
+        entry, exit_ = fill.legs[0].entry_price, prices[0]
+        if direction == LONG:
+            return (exit_ - entry) * quantity
+        return (entry - exit_) * quantity
+
+    def cost_orders(self, fill: EntryFill, prices: list[float],
+                    quantity: int) -> list[tuple[float, int, str]]:
+        leg = fill.legs[0]
+        return [(leg.entry_price, quantity, leg.side),
+                (prices[0], quantity, _flip(leg.side))]
+
+
+class OptionsVehicle(Vehicle):
+    """Bull put spread on LONG, bear call spread on SHORT (spec §6)."""
+
+    instrument_type = "options"
+
+    def resolve_entry(self, sig: Signal) -> EntryFill | None:
+        sym, p = self.inst.symbol, self.params
+        expiry = data.nearest_expiry(self.con, "options", sym, sig.entry_ts.date(),
+                                     p.days_to_expiry)
+        if expiry is None:
+            return None
+        opt = "PUT" if sig.direction == LONG else "CALL"
+        anchor = data.option_anchor(self.con, sym, expiry, opt, sig.entry_ts,
+                                    self.lookahead)
+        if anchor is None:
+            return None
+        strikes = data.strikes_at(self.con, sym, expiry, opt, anchor)
+        if not strikes:
+            return None
+        spot = sig.entry_ref_price
+        short_strike = min(strikes, key=lambda s: (abs(s - spot), s))  # tie → lower
+        i = strikes.index(short_strike)
+        j = i - p.hedge_strikes_away if sig.direction == LONG else i + p.hedge_strikes_away
+        if j < 0 or j >= len(strikes):
+            return None
+        hedge_strike = strikes[j]
+        # Fill order: hedge (long) leg first, then short leg — both at the anchor.
+        hedge = data.option_price(self.con, sym, expiry, opt, hedge_strike, anchor, 0)
+        if hedge is None:
+            return None
+        short = data.option_price(self.con, sym, expiry, opt, short_strike, anchor, 0)
+        if short is None:
+            return None
+        mult = self.inst.contract_multiplier
+        return EntryFill(
+            legs=[Leg(SELL, short.price, opt, short_strike, expiry),
+                  Leg(BUY, hedge.price, opt, hedge_strike, expiry)],
+            expiry=expiry,
+            margin_per_lot=abs(short_strike - hedge_strike) * mult,
+            units_per_lot=mult,
+        )
+
+    def resolve_exit(self, fill, direction, exit_ts, exit_underlying):
+        short_leg, hedge_leg = fill.legs
+        args = (self.con, self.inst.symbol, fill.expiry, short_leg.option_type)
+        # Exit order: short leg first, then hedge; each with the full window.
+        short = data.option_price(*args, short_leg.strike, exit_ts, self.lookahead)
+        if short is None:
+            return ExitMiss([None, None])
+        hedge = data.option_price(*args, hedge_leg.strike, exit_ts, self.lookahead)
+        if hedge is None:
+            return ExitMiss([short.price, None])
+        return ExitFill([short.price, hedge.price], max(short.ts, hedge.ts))
+
+    def gross_pnl(self, direction, fill, prices, quantity):
+        se, he = fill.legs[0].entry_price, fill.legs[1].entry_price
+        sx, hx = prices
+        return ((se - he) - (sx - hx)) * quantity
+
+    def cost_orders(self, fill, prices, quantity):
+        # By leg role, whatever the direction: sell short, buy hedge; buy back, sell hedge.
+        return [(fill.legs[0].entry_price, quantity, SELL),
+                (fill.legs[1].entry_price, quantity, BUY),
+                (prices[0], quantity, BUY),
+                (prices[1], quantity, SELL)]
+
+
+class FuturesVehicle(Vehicle):
+    instrument_type = "futures"
+
+    def resolve_entry(self, sig: Signal) -> EntryFill | None:
+        sym = self.inst.symbol
+        expiry = data.nearest_expiry(self.con, "futures", sym, sig.entry_ts.date(),
+                                     self.params.days_to_expiry)
+        if expiry is None:
+            return None
+        px = data.future_price(self.con, sym, expiry, sig.entry_ts, self.lookahead)
+        if px is None:
+            return None
+        mult = self.inst.contract_multiplier
+        return EntryFill(
+            legs=[Leg(_entry_side(sig.direction), px.price, None, None, expiry)],
+            expiry=expiry,
+            margin_per_lot=self.inst.margin_pct * px.price * mult,
+            units_per_lot=mult,
+        )
+
+    def resolve_exit(self, fill, direction, exit_ts, exit_underlying):
+        px = data.future_price(self.con, self.inst.symbol, fill.expiry, exit_ts,
+                               self.lookahead)
+        if px is None:
+            return ExitMiss([None])
+        return ExitFill([px.price], px.ts)
+
+
+class SpotVehicle(Vehicle):
+    """The underlying itself; both fills are cash prices the engine already has (§7b)."""
+
+    instrument_type = "spot"
+
+    def resolve_entry(self, sig: Signal) -> EntryFill | None:
+        price = sig.entry_ref_price
+        if not price > 0:
+            return None  # corrupt cash row
+        return EntryFill(
+            legs=[Leg(_entry_side(sig.direction), price)],
+            expiry=None,
+            margin_per_lot=price,
+            units_per_lot=1,
+        )
+
+    def resolve_exit(self, fill, direction, exit_ts, exit_underlying):
+        return ExitFill([exit_underlying], exit_ts)
+
+
+_VEHICLES = {"options": OptionsVehicle, "futures": FuturesVehicle, "spot": SpotVehicle}
+
+
+def make_vehicle(cell: Cell, con, lookahead: int) -> Vehicle:
+    return _VEHICLES[cell.instrument.instrument_type](cell, con, lookahead)

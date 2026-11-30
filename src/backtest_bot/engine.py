@@ -1,0 +1,244 @@
+"""The per-cell backtest loop (spec §3–§8, §7c).
+
+One chronological pass over the 5m bars. Per bar, in order:
+  1. apply completed signal candles (trailing-stop ratchet) — before any check
+  2. open the pending signal once its entry candle has started
+  3. while a position is open, run exactly one check: force-close, first bar
+     of a date (open only), gap (open only), or the close
+  4. on exit, settle the trade (exit fill, P&L, costs, account) and pick the
+     next signal straight away
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta
+
+from backtest_bot.account import Account, size_lots
+from backtest_bot.config import Cell, RunConfig
+from backtest_bot.costs import trade_costs
+from backtest_bot.data import Candles
+from backtest_bot.indicators import compute_indicators
+from backtest_bot.instruments import EntryFill, ExitFill, Vehicle
+from backtest_bot.signals import LONG, Signal, SignalBook
+
+BAR = timedelta(minutes=5)
+
+TRAILING_STOP = "trailing_stop"
+FORCE_CLOSE = "force_close"
+NO_DATA_ENTRY = "no_data_entry"
+NO_DATA_EXIT = "no_data_exit"
+INSUFFICIENT_MARGIN = "insufficient_margin"
+
+
+@dataclass
+class TradeRow:
+    direction: str
+    entry_ts: datetime
+    entry_price: float
+    exit_reason: str
+    exit_ts: datetime | None = None
+    initial_stop: float | None = None
+    final_trailing_stop: float | None = None
+    fill: EntryFill | None = None
+    exit_prices: list[float | None] = field(default_factory=list)
+    lots: int | None = None
+    quantity: int | None = None
+    margin_required: float | None = None
+    equity_at_entry: float | None = None
+    gross_pnl: float | None = None
+    costs: object | None = None          # costs.Costs on filled trades
+    net_pnl: float | None = None
+    data_gap_count: int | None = None
+    total_gap_minutes: int | None = None
+
+    @property
+    def filled(self) -> bool:
+        return self.net_pnl is not None
+
+
+@dataclass
+class CellResult:
+    cell: Cell
+    rows: list[TradeRow]
+    open_at_end: int
+    gated_long: int
+    gated_short: int
+
+
+@dataclass
+class _Position:
+    signal: Signal
+    fill: EntryFill
+    lots: int
+    quantity: int
+    margin_required: float
+    equity_at_entry: float
+    initial_stop: float
+    stop: float
+    force_close_day: date | None
+    hh: float | None = None
+    ll: float | None = None
+    gap_count: int = 0
+    gap_minutes: int = 0
+
+
+def completion_times(candles: Candles, bars: Candles) -> list[datetime | None]:
+    """When each signal candle completes: the next candle's ts on the same date,
+    else the close of that date's last 5m bar (None if the date has no bars)."""
+    last_close: dict[date, datetime] = {}
+    for ts in bars.ts:
+        last_close[ts.date()] = ts + BAR
+    out: list[datetime | None] = []
+    n = len(candles.ts)
+    for i, ts in enumerate(candles.ts):
+        if i + 1 < n and candles.ts[i + 1].date() == ts.date():
+            out.append(candles.ts[i + 1])
+        else:
+            out.append(last_close.get(ts.date()))
+    return out
+
+
+def force_close_day(expiry: date, days_before: int, trading_days: set[date],
+                    entry_day: date) -> date:
+    """expiry − days_before, stepped back over dates with no 5m data, never
+    before the entry date (spec §8)."""
+    target = expiry - timedelta(days=days_before)
+    while target not in trading_days and target > entry_day:
+        target -= timedelta(days=1)
+    return max(target, entry_day)
+
+
+def breached(direction: str, price: float, stop: float) -> bool:
+    return price < stop if direction == LONG else price > stop
+
+
+def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
+             vehicle: Vehicle) -> CellResult:
+    p, inst = cell.params, cell.instrument
+    mult = p.atr_multiplier
+    ind = compute_indicators(candles, p)
+    book = SignalBook(candles, ind, p.warmup_candles,
+                      datetime.combine(cfg.start_date, time.min), cfg.re_entry_mode,
+                      p.enable_long_positions, p.enable_short_positions)
+    account = Account(inst.starting_capital)
+
+    completions = sorted((t, i) for i, t in enumerate(completion_times(candles, bars))
+                         if t is not None)
+    trading_days = {ts.date() for ts in bars.ts}
+    n_bars = len(bars.ts)
+    rows: list[TradeRow] = []
+    pos: _Position | None = None
+    pending = book.next_signal()
+    ci = 0
+
+    def try_open(sig: Signal) -> _Position | None:
+        fill = vehicle.resolve_entry(sig)
+        if fill is None:
+            rows.append(TradeRow(sig.direction, sig.entry_ts, sig.entry_ref_price,
+                                 NO_DATA_ENTRY))
+            return None
+        equity = account.equity_at(sig.entry_ts)
+        lots = size_lots(dynamic=cfg.dynamic_position_sizing, lot_size=inst.lot_size,
+                         max_lots=inst.max_lots,
+                         margin_utilization=cfg.margin_utilization,
+                         equity=equity, margin_per_lot=fill.margin_per_lot)
+        if lots < 1:
+            rows.append(TradeRow(sig.direction, sig.entry_ts, sig.entry_ref_price,
+                                 INSUFFICIENT_MARGIN, fill=fill, lots=0, quantity=0,
+                                 equity_at_entry=equity))
+            return None
+        atr_dist = sig.atr_at_crossover * mult
+        stop0 = (sig.entry_ref_price - atr_dist if sig.direction == LONG
+                 else sig.entry_ref_price + atr_dist)
+        fc_day = (force_close_day(fill.expiry, p.force_close_before_days_remain_expiry,
+                                  trading_days, sig.entry_ts.date())
+                  if fill.expiry is not None else None)
+        return _Position(sig, fill, lots, lots * fill.units_per_lot,
+                         lots * fill.margin_per_lot, equity, stop0, stop0, fc_day)
+
+    def settle(pos: _Position, exit_ts: datetime, exit_underlying: float,
+               reason: str) -> None:
+        sig, fill = pos.signal, pos.fill
+        row = TradeRow(sig.direction, sig.entry_ts, sig.entry_ref_price, reason,
+                       exit_ts=exit_ts, initial_stop=pos.initial_stop,
+                       final_trailing_stop=pos.stop, fill=fill, lots=pos.lots,
+                       quantity=pos.quantity, margin_required=pos.margin_required,
+                       equity_at_entry=pos.equity_at_entry,
+                       data_gap_count=pos.gap_count, total_gap_minutes=pos.gap_minutes)
+        out = vehicle.resolve_exit(fill, sig.direction, exit_ts, exit_underlying)
+        if not isinstance(out, ExitFill):
+            row.exit_reason = NO_DATA_EXIT
+            row.exit_prices = out.partial_prices
+        else:
+            row.exit_prices = out.prices
+            row.gross_pnl = vehicle.gross_pnl(sig.direction, fill, out.prices, pos.quantity)
+            row.costs = trade_costs(vehicle.instrument_type,
+                                    vehicle.cost_orders(fill, out.prices, pos.quantity),
+                                    cfg.cost_model_enabled)
+            row.net_pnl = row.gross_pnl - row.costs.total
+            account.record(out.fill_ts, row.net_pnl)
+        rows.append(row)
+
+    for k in range(n_bars):
+        ts = bars.ts[k]
+        bar_open, bar_close = float(bars.open[k]), float(bars.close[k])
+        prev_ts = bars.ts[k - 1] if k > 0 else None
+        next_ts = bars.ts[k + 1] if k + 1 < n_bars else None
+        close_time = ts + BAR
+
+        # 1. completed signal candles ratchet the stop before any check
+        while ci < len(completions) and completions[ci][0] <= close_time:
+            i = completions[ci][1]
+            ci += 1
+            if pos is None or candles.ts[i] < pos.signal.entry_ts:
+                continue
+            atr_i = float(ind.atr[i])
+            if atr_i != atr_i:  # NaN: carry everything unchanged
+                continue
+            if pos.signal.direction == LONG:
+                pos.hh = candles.high[i] if pos.hh is None else max(pos.hh, candles.high[i])
+                pos.stop = max(pos.stop, float(pos.hh) - atr_i * mult)
+            else:
+                pos.ll = candles.low[i] if pos.ll is None else min(pos.ll, candles.low[i])
+                pos.stop = min(pos.stop, float(pos.ll) + atr_i * mult)
+
+        # 2. open the pending signal at its entry candle
+        while pos is None and pending is not None and ts >= pending.entry_ts:
+            pos = try_open(pending)
+            if pos is None:
+                book.on_skip()
+                pending = book.next_signal()
+            else:
+                pending = None
+
+        if pos is None:
+            continue
+
+        # 3. one check per bar
+        direction = pos.signal.direction
+        exit_ts = exit_px = reason = None
+        if (pos.force_close_day is not None
+                and (next_ts is None or next_ts.date() != ts.date())
+                and ts.date() >= pos.force_close_day):
+            exit_ts, exit_px, reason = close_time, bar_close, FORCE_CLOSE
+        elif prev_ts is None or prev_ts.date() != ts.date():
+            if breached(direction, bar_open, pos.stop):
+                exit_ts, exit_px, reason = ts, bar_open, TRAILING_STOP
+        elif (ts - prev_ts).total_seconds() / 60.0 > cfg.max_data_gap_minutes:
+            pos.gap_count += 1
+            pos.gap_minutes += int((ts - prev_ts).total_seconds() / 60.0 - 5)
+            if breached(direction, bar_open, pos.stop):
+                exit_ts, exit_px, reason = ts, bar_open, TRAILING_STOP
+        elif breached(direction, bar_close, pos.stop):
+            exit_ts, exit_px, reason = close_time, bar_close, TRAILING_STOP
+
+        # 4. settle and look for the next signal straight away
+        if exit_ts is not None:
+            settle(pos, exit_ts, exit_px, reason)
+            book.on_exit(direction, exit_ts)
+            pos = None
+            pending = book.next_signal()
+
+    return CellResult(cell, rows, 1 if pos is not None else 0,
+                      book.gated["LONG"], book.gated["SHORT"])
