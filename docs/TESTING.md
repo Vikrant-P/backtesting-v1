@@ -17,6 +17,7 @@ No test needs the real database. Every test builds a small DuckDB file in `tmp_p
 | `test_costs.py` | Per-order charges for each type, worked by hand, including float traps such as `13.725 → 13.73` and `0.47000000000000003` |
 | `test_account_metrics.py` | The spec §7c worked example, `max_lots`, the equity look-ahead guard, equity curve, drawdown episode rules |
 | `test_engine.py` | Whole-engine scenarios on a hand-built market (below) |
+| `test_mtm.py` | Mark-to-market: futures, options and spot marks worked by hand, carry-forward, `no_data_exit` and open-at-end drop their marks, MTM drawdown, marks never change trades |
 | `test_cli.py` | Subprocess runs of the installed `backtest-bot`: output tree and CSV rendering, `--dry-run`, exit code 2 cases, warm-up warning, workers 1 vs 4 byte-identical |
 | `test_oracle.py` | Opt-in. Runs `scripts/compare_with_original.py` for several configs |
 

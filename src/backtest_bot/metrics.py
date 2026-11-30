@@ -38,6 +38,17 @@ def max_drawdown(curve: Curve) -> float:
     return worst
 
 
+def max_drawdown_pct(curve: Curve) -> float:
+    """Largest fall from a running peak as a percentage of that peak."""
+    peak, worst = curve[0][1], 0.0
+    for _, e in curve[1:]:
+        if e > peak:
+            peak = e
+        if peak > 0 and (peak - e) / peak * 100.0 > worst:
+            worst = (peak - e) / peak * 100.0
+    return worst
+
+
 def drawdown_episodes(curve: Curve) -> list[tuple[float, float, datetime, datetime]]:
     """(peak, trough, start, end) per episode (spec §12 "Drawdown episode semantics").
 
@@ -82,6 +93,9 @@ class Summary:
     total_net_pnl: float
     total_costs: float
     max_drawdown: float
+    max_drawdown_mtm: float
+    max_drawdown_mtm_pct: float
+    worst_open_pnl: float | None
     sharpe: float | None
     sortino: float | None
     avg_trade_pnl: float | None
@@ -127,6 +141,7 @@ def summarize(result: CellResult, dynamic_sizing: bool) -> Summary:
     durs = [(end - start).total_seconds() / 3600.0 for _, _, start, end in episodes]
     margins = [r.margin_required for r in rows if r.margin_required is not None]
     total_net = sum(nets, 0.0)
+    worsts = [r.worst_open_pnl for r in filled if r.worst_open_pnl is not None]
 
     return Summary(
         cell=cell.number,
@@ -146,6 +161,9 @@ def summarize(result: CellResult, dynamic_sizing: bool) -> Summary:
         total_net_pnl=total_net,
         total_costs=sum((r.costs.total for r in filled), 0.0),
         max_drawdown=max_drawdown(curve),
+        max_drawdown_mtm=max_drawdown(result.mtm_curve),
+        max_drawdown_mtm_pct=max_drawdown_pct(result.mtm_curve),
+        worst_open_pnl=min(worsts) if worsts else None,
         sharpe=sharpe,
         sortino=sortino,
         avg_trade_pnl=(total_net / k) if k else None,

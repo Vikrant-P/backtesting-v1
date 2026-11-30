@@ -12,15 +12,15 @@ All code is in `src/backtest_bot/`, one flat package.
 |---|---|
 | `cli.py` | `backtest-bot run CONFIG [--dry-run] [--output-dir DIR]`. Loads the config, validates the data, runs the sweep and writes the output. Exit codes: 0 success, 2 config or data problem, 1 runtime failure |
 | `config.py` | Strict YAML loading (duplicate keys rejected), pydantic models, grid expansion into `Cell`s, `combo_id` |
-| `data.py` | Every SQL query. Read-only connection, candle loading, expiry selection, `data_lookahead` price lookups, option anchor and strikes |
+| `data.py` | Every SQL query. Read-only connection, candle loading, expiry selection, `data_lookahead` price lookups, option anchor and strikes, per-contract minute series for marks |
 | `validation.py` | Startup coverage checks for every instrument and timeframe, collected into one error. Warm-up shortage warnings |
 | `indicators.py` | ta-lib SMA, filter SMA and ATR. Builds the long and short trigger lines |
 | `signals.py` | `detect_crosses` (pure) and `SignalBook`, which owns eligibility, direction gating and re-entry arming for one cell |
-| `instruments.py` | One vehicle class per type: `OptionsVehicle`, `FuturesVehicle`, `SpotVehicle`. Each resolves entry and exit fills and knows its margin per lot, gross P&L and chargeable orders |
+| `instruments.py` | One vehicle class per type: `OptionsVehicle`, `FuturesVehicle`, `SpotVehicle`. Each resolves entry and exit fills and knows its margin per lot, gross P&L and chargeable orders. `marker()` values an open position at a bar close |
 | `account.py` | `Account` (equity from realised P&L, with the look-ahead guard) and `size_lots` |
 | `costs.py` | Zerodha charges, per order, with the exact rounding rules |
 | `engine.py` | `run_cell`: the chronological loop for one sweep cell |
-| `metrics.py` | Equity curve, drawdowns and the summary row |
+| `metrics.py` | Equity curve, drawdowns (closed-trade and mark-to-market) and the summary row |
 | `report.py` | CSV rendering and writing |
 | `sweep.py` | Loads shared data and runs the cells, in parallel threads when `workers > 1` |
 
@@ -51,6 +51,7 @@ graph LR
 2. **Open.** If a signal is pending and its entry candle has started, resolve the entry fill and size the position. If the fill can't be resolved, or sizing gives zero lots, record a skip and pick the next signal.
 3. **Check.** With a position open, run exactly one check: force-close, first bar of the day (open only), gap (open only), or the close.
 4. **Settle.** On an exit, resolve the exit fill, compute P&L and costs, record the result on the account and pick the next signal straight away.
+5. **Mark.** With no exit on this bar, value the open position at the bar's close: realised equity plus unrealised gross P&L. Options and futures load each held contract's minute closes once, when the position opens. Marks are buffered on the position and added to `CellResult.mtm_curve` only if the trade settles with P&L. Nothing reads them back during the loop.
 
 Trades settle inside the loop, so the account always knows its realised equity at the next entry. That is what dynamic sizing needs.
 
@@ -62,6 +63,7 @@ Trades settle inside the loop, so the account always knows its realised equity a
 - A signal candle feeds the trailing stop only once it has completed, measured on the 5m clock.
 - An exit price found by looking forward (`data_lookahead`) counts towards equity only for entries at or after its matched minute (`Account.equity_at`).
 - Each cell's indicator series starts at its own warm-up, so a cell's results never depend on other cells in the grid.
+- Mark-to-market values are output only. They never feed a stop, an exit, a fill or sizing (`tests/test_mtm.py::test_marks_do_not_change_trades`).
 
 `tests/test_engine.py` checks the first and last of these directly.
 

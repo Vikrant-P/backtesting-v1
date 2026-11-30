@@ -7,6 +7,7 @@ derivative prices to record fills.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
@@ -45,6 +46,29 @@ class ExitMiss:
     partial_prices: list[float | None] = field(default_factory=list)
 
 
+# Unrealised gross P&L of an open position, given a 5m bar's close time and the
+# underlying's close on that bar (spec §12 "Mark-to-market drawdown").
+Marker = Callable[[datetime, float], float]
+
+
+class AsOf:
+    """Last known price at or before a time, read from a ts-ordered series.
+
+    Queries must come in non-decreasing time order. Before the first row the
+    price is `default` (the leg's entry price, so that leg contributes 0).
+    """
+
+    def __init__(self, ts: list[datetime], prices: list[float], default: float):
+        self.ts, self.prices, self.i, self.last = ts, prices, 0, default
+
+    def at(self, t: datetime) -> float:
+        ts, n = self.ts, len(self.ts)
+        while self.i < n and ts[self.i] <= t:
+            self.last = self.prices[self.i]
+            self.i += 1
+        return self.last
+
+
 def _entry_side(direction: str) -> str:
     return BUY if direction == LONG else SELL
 
@@ -68,6 +92,14 @@ class Vehicle:
 
     def resolve_exit(self, fill: EntryFill, direction: str, exit_ts: datetime,
                      exit_underlying: float) -> ExitFill | ExitMiss:
+        raise NotImplementedError
+
+    def marker(self, fill: EntryFill, direction: str, quantity: int,
+               entry_ts: datetime, until: datetime | None) -> Marker:
+        """Values the open position at each 5m bar close. Derivative legs read
+        minute closes with ts <= the bar's close time (minute rows are stamped
+        at their close), carrying the last price forward; `until` bounds the
+        price history loaded (the day after the force-close day)."""
         raise NotImplementedError
 
     def gross_pnl(self, direction: str, fill: EntryFill, prices: list[float],
@@ -139,6 +171,14 @@ class OptionsVehicle(Vehicle):
             return ExitMiss([short.price, None])
         return ExitFill([short.price, hedge.price], max(short.ts, hedge.ts))
 
+    def marker(self, fill, direction, quantity, entry_ts, until):
+        legs = [AsOf(*data.option_series(self.con, self.inst.symbol, fill.expiry,
+                                         leg.option_type, leg.strike, entry_ts, until),
+                     leg.entry_price)
+                for leg in fill.legs]
+        return lambda t, _u: self.gross_pnl(direction, fill,
+                                            [leg.at(t) for leg in legs], quantity)
+
     def gross_pnl(self, direction, fill, prices, quantity):
         se, he = fill.legs[0].entry_price, fill.legs[1].entry_price
         sx, hx = prices
@@ -179,6 +219,12 @@ class FuturesVehicle(Vehicle):
             return ExitMiss([None])
         return ExitFill([px.price], px.ts)
 
+    def marker(self, fill, direction, quantity, entry_ts, until):
+        leg = AsOf(*data.future_series(self.con, self.inst.symbol, fill.expiry,
+                                       entry_ts, until),
+                   fill.legs[0].entry_price)
+        return lambda t, _u: self.gross_pnl(direction, fill, [leg.at(t)], quantity)
+
 
 class SpotVehicle(Vehicle):
     """The underlying itself; both fills are cash prices the engine already has (§7b)."""
@@ -198,6 +244,9 @@ class SpotVehicle(Vehicle):
 
     def resolve_exit(self, fill, direction, exit_ts, exit_underlying):
         return ExitFill([exit_underlying], exit_ts)
+
+    def marker(self, fill, direction, quantity, entry_ts, until):
+        return lambda _t, u: self.gross_pnl(direction, fill, [u], quantity)
 
 
 _VEHICLES = {"options": OptionsVehicle, "futures": FuturesVehicle, "spot": SpotVehicle}

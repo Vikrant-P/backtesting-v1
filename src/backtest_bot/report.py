@@ -21,7 +21,8 @@ TRADE_COLUMNS = (
     + [f"leg{n}_{f}" for n in (1, 2) for f in LEG_FIELDS]
     + ["lots", "quantity", "margin_required", "equity_at_entry", "gross_pnl",
        "brokerage", "stt", "transaction", "sebi", "stamp", "gst", "total_costs",
-       "net_pnl", "exit_reason", "data_gap_count", "total_gap_minutes"]
+       "net_pnl", "worst_open_pnl", "exit_reason", "data_gap_count",
+       "total_gap_minutes"]
 )
 
 SUMMARY_COLUMNS = [f.name for f in fields(Summary)]
@@ -78,6 +79,7 @@ def trade_record(cell: Cell, r: TradeRow) -> dict:
         "transaction": c.transaction if c else None, "sebi": c.sebi if c else None,
         "stamp": c.stamp if c else None, "gst": c.gst if c else None,
         "total_costs": c.total if c else None, "net_pnl": r.net_pnl,
+        "worst_open_pnl": r.worst_open_pnl,
         "exit_reason": r.exit_reason, "data_gap_count": r.data_gap_count,
         "total_gap_minutes": r.total_gap_minutes,
     })

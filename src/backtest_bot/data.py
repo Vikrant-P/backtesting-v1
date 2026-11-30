@@ -217,3 +217,31 @@ def strikes_at(con, symbol: str, expiry: date, option_type: str,
         'AND option_type = ? AND ts = ? AND "close" IS NOT NULL AND strike IS NOT NULL',
         [symbol, expiry, option_type, ts]).fetchall()
     return sorted(float(r[0]) for r in rows)
+
+
+# --- price series for intra-trade marks (spec §12 "Mark-to-market drawdown") ---
+
+def _series(con, sql: str, params: list) -> tuple[list[datetime], list[float]]:
+    rows = con.execute(sql, params).fetchall()
+    return [r[0] for r in rows], [float(r[1]) for r in rows]
+
+
+def option_series(con, symbol: str, expiry: date, option_type: str, strike: float,
+                  lo: datetime, hi: datetime) -> tuple[list[datetime], list[float]]:
+    """Non-NULL minute closes of one option contract with lo <= ts < hi, in ts order."""
+    return _series(
+        con,
+        'SELECT ts, "close" FROM options WHERE symbol = ? AND expiry = ? '
+        'AND option_type = ? AND strike = ? AND ts >= ? AND ts < ? '
+        'AND "close" IS NOT NULL ORDER BY ts',
+        [symbol, expiry, option_type, strike, lo, hi])
+
+
+def future_series(con, symbol: str, expiry: date, lo: datetime,
+                  hi: datetime) -> tuple[list[datetime], list[float]]:
+    """Non-NULL minute closes of one futures contract with lo <= ts < hi, in ts order."""
+    return _series(
+        con,
+        'SELECT ts, "close" FROM futures WHERE symbol = ? AND expiry = ? '
+        'AND ts >= ? AND ts < ? AND "close" IS NOT NULL ORDER BY ts',
+        [symbol, expiry, lo, hi])

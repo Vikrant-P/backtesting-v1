@@ -651,8 +651,23 @@ Each sweep cell loads its own signal series, starting `warmup_candles` candles b
 - **Equity curve:** per-trade granularity, starting from `starting_capital`, accumulating net P&L.
 - **Trade return:** `net_pnl / starting_capital` with dynamic sizing off, `net_pnl / equity_at_entry` with it on (§7c).
 - **Sharpe / Sortino:** computed **per trade** — `mean(trade_returns) / stdev(trade_returns)` (Sortino using downside deviation). **Risk-free rate = 0, no annualization.**
-- **Max drawdown:** computed on the **closed-trade** equity curve. No intra-trade mark-to-market.
+- **Max drawdown:** `max_drawdown` and the drawdown-episode columns use the **closed-trade** equity curve. `max_drawdown_mtm` / `max_drawdown_mtm_pct` add an intra-trade **mark-to-market** curve (below).
 - `NA` trades (unresolvable prices, §2) and `insufficient_margin` skips (§7c) are excluded from metrics and reported separately as counts.
+
+#### Mark-to-market drawdown
+
+The open position is valued at the close of every 5m bar it stays open through. This covers the entry bar and excludes the bar it exits on. These marks are for reporting only: no signal, stop, exit, fill or sizing reads them.
+
+- **Mark** = realised equity (starting capital + net P&L of earlier filled trades) + the position's **unrealised gross P&L**. Costs are left out until the exit, when the trade's net P&L is booked.
+- **Prices:**
+  - Spot uses the bar's close.
+  - Options and futures legs use the last non-NULL minute close of the held contract with `ts` ≤ the bar's close time. Derivative minute rows are stamped at their close: 09:16 is the first minute.
+  - A missing minute carries the last price forward. Before a leg's first row, its entry price is used.
+  - Unrealised P&L uses the trade's own P&L formula (§6, §7, §7b) with these prices in place of exit prices.
+- **MTM curve:** seeded with `starting_capital`. Each filled trade adds its marks, then its exit point at `exit_ts`, which is realised equity after its net P&L. The exit points are the closed-trade curve, so `max_drawdown_mtm ≥ max_drawdown`.
+- **Trades without P&L** (`no_data_exit`, and a spot position still open at the end) contribute no marks, just as they contribute nothing to the closed-trade curve.
+- `max_drawdown_mtm` is the largest peak-to-trough fall in currency on this curve. `max_drawdown_mtm_pct` is the largest fall as a percentage of its running peak; it may come from a different episode than the currency maximum.
+- `worst_open_pnl` (trades.csv) is the trade's lowest unrealised gross P&L across its marks. It is `NA` when the trade has no marks, for example when it exits on its entry bar. It can be positive if the trade never went below its entry. The summary's `worst_open_pnl` is the lowest across filled trades.
 
 ### Output structure
 
@@ -679,6 +694,7 @@ One row per signal (filled or skipped):
 - per-leg detail for up to two legs. `leg1_*` is the short leg of a spread, or the only leg of a futures or spot trade; `leg2_*` is the hedge leg (options only, `NA` otherwise). Each leg has `side` (buy/sell), `option_type`, `strike`, `expiry`, entry price and exit price (`NA` where a field doesn't apply, e.g. `strike` for futures)
 - `lots`, `quantity` (`lots × units per lot`), `margin_required`, `equity_at_entry` (§7c)
 - `gross_pnl`, cost breakdown (brokerage, STT, transaction, SEBI, stamp duty, GST), `total_costs`, `net_pnl`
+- `worst_open_pnl` — lowest unrealised gross P&L while open (see "Mark-to-market drawdown")
 - `exit_reason` — `trailing_stop` or `force_close` for a closed trade; `no_data_entry`, `no_data_exit` or `insufficient_margin` for a skip (§2, §7c)
 - A spot position still open at the end of data gets no row (§8); it is counted in the summary's `open_at_end`.
 
@@ -692,7 +708,7 @@ Cumulative capital after each closed trade, for that combo/instrument.
 
 ### `summary.csv`
 
-One row per (instrument × combo), starting with its `cell` number: total trades (trade rows), filled trades, `NA` trades (`no_data_entry` + `no_data_exit`), `insufficient_margin` skips, `open_at_end`, long/short signals ignored because the direction is disabled, highest `margin_required` (the most capital any one trade needed), win rate, total net P&L, total costs, max drawdown, Sharpe, Sortino, average trade P&L, average holding period, followed by the drawdown-episode columns: the top-8 drawdown percentages `drawdown_1_pct` through `drawdown_8_pct` (deepest first, `0.0`-padded when fewer than eight episodes), the average drawdown percentage `average_drawdown_pct`, and the maximum and average drawdown duration in hours `max_drawdown_duration_hours` / `avg_drawdown_duration_hours`.
+One row per (instrument × combo), starting with its `cell` number: total trades (trade rows), filled trades, `NA` trades (`no_data_entry` + `no_data_exit`), `insufficient_margin` skips, `open_at_end`, long/short signals ignored because the direction is disabled, highest `margin_required` (the most capital any one trade needed), win rate, total net P&L, total costs, max drawdown, `max_drawdown_mtm`, `max_drawdown_mtm_pct`, `worst_open_pnl`, Sharpe, Sortino, average trade P&L, average holding period, followed by the drawdown-episode columns: the top-8 drawdown percentages `drawdown_1_pct` through `drawdown_8_pct` (deepest first, `0.0`-padded when fewer than eight episodes), the average drawdown percentage `average_drawdown_pct`, and the maximum and average drawdown duration in hours `max_drawdown_duration_hours` / `avg_drawdown_duration_hours`.
 
 #### Drawdown episode semantics
 
@@ -713,7 +729,7 @@ The eleven drawdown-episode columns segment the same **closed-trade** equity cur
 - Optimization or search algorithms over parameters — the grid (§10) is plain full enumeration.
 - Per-instrument parameter grids — one grid applies to every instrument.
 - Portfolio-level / shared-capital backtesting across instruments.
-- Margin calls and mark-to-market margin checks during a trade, and exchange SPAN margin files — margin is the §7c approximation, checked at entry only.
+- Margin calls and mark-to-market margin checks during a trade, and exchange SPAN margin files — margin is the §7c approximation, checked at entry only. Intra-trade marks (§12) are reported, but never trigger an exit or a margin call.
 - Slippage modeling — `close`-price fills only.
 - Partial fills, leg-failure simulation, order retries — not meaningful in a price replay.
 - Live execution, broker/data-provider integration, Telegram notifications, crash recovery / state persistence.
@@ -816,5 +832,6 @@ v1 matches the original engine (`backtesting-sma`) except for:
 7. **Re-entry timing fix (§3)** — the original only looked for a new signal when a signal candle completed. In `immediate` mode, after an exit on a day's last bar, a cross on that day's final candle was noticed hours into the next day but stamped with that day's 09:15 entry, skipping the 5m checks in between and leaving the entry candle out of the trailing stop. v1 picks the next signal straight after every exit, so the entry opens on its real entry bar. `strict_reset` can't trigger this and is unaffected.
 8. **Warm-up per cell (§11)** — the original started every combo's signal series at the largest warm-up of all combos on that timeframe, so a combo's ATR depended on the rest of the grid. v1 starts each cell's series at its own warm-up.
 9. **`no_data_exit` label (§12)** — the original wrote `trailing_stop`/`force_close` in `exit_reason` on exit-side skips; v1 writes `no_data_exit`. `combo_id` numbers use the shortest form (`3`, `2.5`) rather than 6 significant digits.
+10. **Mark-to-market drawdown (§12)** — new `max_drawdown_mtm`, `max_drawdown_mtm_pct` and `worst_open_pnl` columns. The original reported closed-trade drawdown only; that column is unchanged.
 
 **Checking v1 against the original:** with sizing off, the filter off, `strict_reset` and the same parameters, options and futures trade logs must match the original trade for trade — same entries, exits, prices, P&L and costs. Run the original with one combo per config (change 8). Spot is excluded because its sizing changed.

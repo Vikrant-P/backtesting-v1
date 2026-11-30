@@ -6,7 +6,8 @@ One chronological pass over the 5m bars. Per bar, in order:
   3. while a position is open, run exactly one check: force-close, first bar
      of a date (open only), gap (open only), or the close
   4. on exit, settle the trade (exit fill, P&L, costs, account) and pick the
-     next signal straight away
+     next signal straight away; otherwise mark the open position to market at
+     the bar's close (reporting only — marks never feed a decision)
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from backtest_bot.config import Cell, RunConfig
 from backtest_bot.costs import trade_costs
 from backtest_bot.data import Candles
 from backtest_bot.indicators import compute_indicators
-from backtest_bot.instruments import EntryFill, ExitFill, Vehicle
+from backtest_bot.instruments import EntryFill, ExitFill, Marker, Vehicle
 from backtest_bot.signals import LONG, Signal, SignalBook
 
 BAR = timedelta(minutes=5)
@@ -51,6 +52,7 @@ class TradeRow:
     net_pnl: float | None = None
     data_gap_count: int | None = None
     total_gap_minutes: int | None = None
+    worst_open_pnl: float | None = None   # lowest unrealised gross P&L at a bar close
 
     @property
     def filled(self) -> bool:
@@ -64,6 +66,10 @@ class CellResult:
     open_at_end: int
     gated_long: int
     gated_short: int
+    # Equity at every 5m bar close while a filled trade was open (realised equity
+    # + unrealised gross P&L), plus realised equity at each exit; seeded with
+    # (None, starting_capital). Spec §12 "Mark-to-market drawdown".
+    mtm_curve: list[tuple[datetime | None, float]] = field(default_factory=list)
 
 
 @dataclass
@@ -77,6 +83,9 @@ class _Position:
     initial_stop: float
     stop: float
     force_close_day: date | None
+    marker: Marker
+    marks: list[tuple[datetime, float]] = field(default_factory=list)
+    worst: float | None = None
     hh: float | None = None
     ll: float | None = None
     gap_count: int = 0
@@ -122,6 +131,8 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
                       datetime.combine(cfg.start_date, time.min), cfg.re_entry_mode,
                       p.enable_long_positions, p.enable_short_positions)
     account = Account(inst.starting_capital)
+    realised = inst.starting_capital          # equity after the last filled trade
+    mtm_curve: list[tuple[datetime | None, float]] = [(None, realised)]
 
     completions = sorted((t, i) for i, t in enumerate(completion_times(candles, bars))
                          if t is not None)
@@ -154,11 +165,16 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
         fc_day = (force_close_day(fill.expiry, p.force_close_before_days_remain_expiry,
                                   trading_days, sig.entry_ts.date())
                   if fill.expiry is not None else None)
-        return _Position(sig, fill, lots, lots * fill.units_per_lot,
-                         lots * fill.margin_per_lot, equity, stop0, stop0, fc_day)
+        quantity = lots * fill.units_per_lot
+        until = (datetime.combine(fc_day + timedelta(days=1), time.min)
+                 if fc_day is not None else None)
+        marker = vehicle.marker(fill, sig.direction, quantity, sig.entry_ts, until)
+        return _Position(sig, fill, lots, quantity, lots * fill.margin_per_lot,
+                         equity, stop0, stop0, fc_day, marker)
 
     def settle(pos: _Position, exit_ts: datetime, exit_underlying: float,
                reason: str) -> None:
+        nonlocal realised
         sig, fill = pos.signal, pos.fill
         row = TradeRow(sig.direction, sig.entry_ts, sig.entry_ref_price, reason,
                        exit_ts=exit_ts, initial_stop=pos.initial_stop,
@@ -177,7 +193,12 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
                                     vehicle.cost_orders(fill, out.prices, pos.quantity),
                                     cfg.cost_model_enabled)
             row.net_pnl = row.gross_pnl - row.costs.total
+            row.worst_open_pnl = pos.worst
             account.record(out.fill_ts, row.net_pnl)
+            # Marks of a trade with no exit price are dropped, like its P&L.
+            realised = realised + row.net_pnl
+            mtm_curve.extend(pos.marks)
+            mtm_curve.append((exit_ts, realised))
         rows.append(row)
 
     for k in range(n_bars):
@@ -239,6 +260,12 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
             book.on_exit(direction, exit_ts)
             pos = None
             pending = book.next_signal()
+        else:
+            # 5. still open: mark to market at the bar's close
+            u = pos.marker(close_time, bar_close)
+            pos.marks.append((close_time, realised + u))
+            if pos.worst is None or u < pos.worst:
+                pos.worst = u
 
     return CellResult(cell, rows, 1 if pos is not None else 0,
-                      book.gated["LONG"], book.gated["SHORT"])
+                      book.gated["LONG"], book.gated["SHORT"], mtm_curve)

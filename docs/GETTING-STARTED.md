@@ -69,6 +69,7 @@ output/<run_id>/
 - `trades.csv` has one row per signal that tried to open a position. Filled trades have P&L. Skips (`no_data_entry`, `no_data_exit`, `insufficient_margin`) have `NA` in the price and P&L fields.
 - `equity.csv` holds equity after each filled trade; the first row is the starting capital.
 - `summary.csv` starts with a `cell` column: cell 7 is the `007_…` folder. It includes trade counts, skip counts, win rate, P&L, costs, max drawdown, per-trade Sharpe and Sortino, holding period and drawdown episodes.
+- Drawdown comes in two forms. `max_drawdown` and the `drawdown_*` episode columns use equity after each closed trade. `max_drawdown_mtm` / `max_drawdown_mtm_pct` also count the open position, valued at every 5m bar close, so they show how deep a losing trade went before it was stopped out. `worst_open_pnl` in `trades.csv` is each trade's lowest point while open.
 
 Column definitions are in [backtest-bot-spec.md §12](backtest-bot-spec.md#12-metrics--output-csv).
 

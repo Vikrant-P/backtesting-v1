@@ -10,6 +10,7 @@ v1 is a simpler rewrite of the original engine in `../backtesting-sma`. With siz
 - **An optional long-SMA trend filter**.
 - **One `parameters` grid** that runs every combination of the values listed.
 - **pydantic config validation** that reports every problem at once.
+- **Mark-to-market drawdown**: open positions are valued at every 5m bar close, alongside the closed-trade drawdown.
 
 ## Quick start
 
@@ -69,7 +70,8 @@ This config gives 8 cells per instrument, 16 in all. Every key is described in [
 output/<run_id>/
   run_config.csv                                    every cell's full parameter set
   summary.csv                                       one row per cell: trades, skips, win rate,
-                                                    P&L, costs, drawdowns, Sharpe/Sortino
+                                                    P&L, costs, drawdowns (closed-trade and
+                                                    mark-to-market), Sharpe/Sortino
   <symbol>_<instrument_type>/<cell>_<combo_id>/trades.csv  one row per signal, filled or skipped
   <symbol>_<instrument_type>/<cell>_<combo_id>/equity.csv  equity after each closed trade
 ```
