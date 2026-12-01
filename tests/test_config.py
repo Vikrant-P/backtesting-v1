@@ -207,9 +207,11 @@ def test_example_config_shows_every_key():
     from pathlib import Path
 
     from backtest_bot.config import (
-        FuturesInstrument, OptionsInstrument, Parameters, RunConfig, SpotInstrument)
+        FuturesHedgedInstrument, FuturesInstrument, OptionsInstrument, Parameters,
+        RunConfig, SpotInstrument)
     text = (Path(__file__).parents[1] / "configs/example.yaml").read_text()
-    for model in (RunConfig, OptionsInstrument, FuturesInstrument, SpotInstrument, Parameters):
+    for model in (RunConfig, OptionsInstrument, FuturesInstrument, SpotInstrument,
+                  FuturesHedgedInstrument, Parameters):
         for key in model.model_fields:
             assert f"{key}:" in text, f"{model.__name__}.{key} missing from example.yaml"
     assert "instrument_type: spot" in text

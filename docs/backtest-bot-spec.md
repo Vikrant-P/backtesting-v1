@@ -1,6 +1,6 @@
 # Backtesting Bot — Strategy & Implementation Spec
 
-A backtesting engine that replays a price-based trading strategy against historical data stored in DuckDB, simulating entries and exits on options, futures, or spot.
+A backtesting engine that replays a price-based trading strategy against historical data stored in DuckDB, simulating entries and exits on options, futures, futures hedged with an option, or spot.
 
 No live orders, no broker or data-provider integration. Output is CSV.
 
@@ -10,7 +10,7 @@ This is the spec for **v1**, a fresh rewrite of the original engine (`backtestin
 
 ## 1. Core Principle
 
-**All decisions — SMA, ATR, trailing stop, entry and exit — are computed from the underlying's spot price. Orders are simulated on options, futures, or spot (the underlying itself as the tradable instrument).**
+**All decisions — SMA, ATR, trailing stop, entry and exit — are computed from the underlying's spot price. Orders are simulated on options, futures, futures hedged with a bought option, or spot (the underlying itself as the tradable instrument).**
 
 The derivative is the execution vehicle; its own price never influences a decision. It is read solely to record fills and compute P&L.
 
@@ -166,7 +166,7 @@ All `ts` values are treated as **naive IST**. No timezone conversion is performe
 Before any run starts, validate for every configured instrument and every `timeframe` in the parameter grid (§10):
 
 - rows exist in `cash` at that signal timeframe **and** at `5m`, covering `start_date`–`end_date`
-- for `options`/`futures` instruments (per `instrument_type`): rows exist in the derivative table covering the same range, and the relevant expiry table has entries covering the range. **Spot instruments check `cash` only** — no derivative-table or expiry-table validation applies
+- for `options`/`futures` instruments (per `instrument_type`): rows exist in the derivative table covering the same range, and the relevant expiry table has entries covering the range. `futures_hedged` instruments check **both** derivative tables and **both** expiry tables (§7d). **Spot instruments check `cash` only** — no derivative-table or expiry-table validation applies
 - every signal timeframe is ≥ 1h
 - every `stop_check_timeframe` fits every signal timeframe in the grid (§4). This is checked with the config, before the database is opened
 - warm-up history before `start_date` (§11) is checked too, but a shortage is only a **warning** that delays the first eligible signal, never a failure
@@ -476,7 +476,7 @@ Spot positions carry **no contract expiry**: `force_close` (§8) never applies, 
 
 ## 7c. Position Sizing & Margin
 
-All three instrument types size the same way. Each type defines how many units make one lot and how much margin one lot needs.
+Every instrument type sizes the same way. Each type defines how many units make one lot and how much margin one lot needs.
 
 ### Margin per lot
 
@@ -485,6 +485,7 @@ All three instrument types size the same way. Each type defines how many units m
 | Options spread | `contract_multiplier` | `abs(short_strike − hedge_strike) × contract_multiplier`: the spread's maximum loss, ignoring the credit received (slightly conservative) |
 | Futures | `contract_multiplier` | `margin_pct × futures entry fill × contract_multiplier` |
 | Spot | 1 | the entry fill: 100%, no leverage |
+| Futures + option hedge (§7d) | `contract_multiplier` | `(margin_pct × futures entry fill + option entry fill) × contract_multiplier`: futures margin plus the premium paid. No hedge margin benefit is modelled (slightly conservative) |
 
 Margin comes from the trade's own entry fill (the strikes and prices resolved at entry), so it follows the price level of the period being tested.
 
@@ -522,6 +523,48 @@ Example (futures, NIFTY at 26,000, `contract_multiplier: 65`, `margin_pct: 0.12`
 
 ---
 
+## 7d. Futures + Option Hedge (Simulated)
+
+`instrument_type: futures_hedged` trades the future and buys a protective option with it:
+
+| Signal | Future | Option bought |
+|---|---|---|
+| Long | buy | `PUT` |
+| Short | sell | `CALL` |
+
+The stop, exits and force-close are those of every other type (§4, §8); the hedge changes only fills, margin, P&L, costs and marks.
+
+### Contract selection
+
+- **Expiry:** the futures expiry, chosen as in §7 (nearest in `future_expiries` at least `days_to_expiry` calendar days out). The option uses **the same expiry**; weekly option expiries are never used. If that expiry has no priced option chain within `data_lookahead` (it is missing from the `options` table), the signal is skipped `no_data_entry`.
+- **Strikes:** the distinct strikes with a non-`NULL` close at the option anchor minute, as in §2 and §6.
+- **Strike** — set by the grid key `hedge_mode` (§10). Every mode uses only spot-derived values (§1), never option prices:
+
+| `hedge_mode` | Strike |
+|---|---|
+| `strikes` | ATM = the listed strike nearest the entry reference price (tie → lower, as §6). Hedge = `hedge_otm_strikes` listed strikes below ATM for a put, above for a call. Off the end of the chain → `no_data_entry` |
+| `pct` | The listed strike nearest `entry_ref × (1 − hedge_otm_pct / 100)` for a put, `× (1 + hedge_otm_pct / 100)` for a call |
+| `stop` | The listed strike nearest the trade's initial stop (§4: `entry_ref ∓ ATR × atr_multiplier`), so the option starts paying off around where the stop would exit |
+
+For `pct` and `stop`, a tie between two strikes goes further out of the money (the lower strike for a put, the higher for a call).
+
+### Fills
+
+- Entry: **option first** (at the anchor minute), **then the future** (its own `data_lookahead` lookup). Exit: **future first, then option**, each with the full window. The exit fill timestamp is the later of the two matched minutes.
+- Either leg unresolvable at entry skips the signal (`no_data_entry`); at exit the trade is `no_data_exit` (§2). There is no partial entry and no last-price fallback.
+- `quantity = lots × contract_multiplier`, the same for both legs.
+
+### P&L
+
+```
+gross_pnl = futures_pnl + (option_exit − option_entry) × quantity
+futures_pnl = (exit − entry) × quantity for longs; inverted for shorts (§7)
+```
+
+Charges are those of each leg's own market (§9). Trade legs: `leg1_*` is the future, `leg2_*` the option (§12).
+
+---
+
 ## 8. Force-Close Before Expiry
 
 - Config: `force_close_before_days_remain_expiry`, in **calendar days**.
@@ -550,6 +593,7 @@ Slippage is not modeled (only `close` prices are available), but **transaction c
 - Spot exclusion notes: the **BSE** rates present in the source rate sheet (`docs/zerodha_charges.csv`) are unused — the engine trades NSE symbols. The **Equity Intraday** column is unused: spot trades are charged **delivery rates always** (§7b) — a same-day round trip still pays the delivery table, slightly overcharging real intraday behavior; accepted.
 - Turnover / premium = `price × quantity` at that leg's fill, where `quantity = lots × units per lot` (§7c).
 - A two-leg spread therefore incurs brokerage on 2 orders at entry and 2 at exit.
+- A `futures_hedged` trade (§7d) charges its futures orders at the futures rates and its option orders at the options rates.
 - `cost_model_enabled` config flag can disable costs entirely for a pure signal-P&L comparison run. Defaults to **on**. With costs off, every charge is `0.0` (not `NA`) and `net_pnl = gross_pnl`.
 
 ### Rounding and order
@@ -559,7 +603,7 @@ Charges are computed **per order**, then each charge is summed across the trade'
 - STT is rounded half-up to the whole rupee (`floor(x + 0.5)`).
 - Transaction, SEBI, stamp duty and futures brokerage use `round(x, 2)` on the float product.
 - GST is `round(0.18 × (brokerage + SEBI + transaction), 2)`, using the already-rounded components.
-- Options orders, in this order and whatever the direction: short leg entry (sell), hedge leg entry (buy), short leg exit (buy), hedge leg exit (sell). Futures and spot: entry then exit, buy-then-sell for LONG, sell-then-buy for SHORT.
+- Options orders, in this order and whatever the direction: short leg entry (sell), hedge leg entry (buy), short leg exit (buy), hedge leg exit (sell). Futures and spot: entry then exit, buy-then-sell for LONG, sell-then-buy for SHORT. Futures + option hedge: option entry (buy), futures entry, futures exit, option exit (sell).
 - `total_costs = brokerage + STT + transaction + SEBI + stamp + GST`, summed in that order. `gross_pnl` is never rounded.
 
 ---
@@ -576,6 +620,9 @@ parameters:
   atr_multiplier: [2.5, 3.0]
   days_to_expiry: 14
   hedge_strikes_away: 4
+  hedge_mode: [strikes, pct, stop]
+  hedge_otm_strikes: [2, 4]
+  hedge_otm_pct: 1.5
   force_close_before_days_remain_expiry: 1
   enable_long_sma_filter: [false, true]
   long_sma_filter_period: [50, 200]
@@ -591,9 +638,12 @@ parameters:
 | `atr_period` | all | yes |
 | `atr_multiplier` | all | yes |
 | `stop_check_timeframe` | all | no, default `5m` (§4) |
-| `days_to_expiry` | options, futures | when any options/futures instrument is configured |
-| `force_close_before_days_remain_expiry` | options, futures | when any options/futures instrument is configured |
+| `days_to_expiry` | options, futures, futures_hedged | when any of those instruments is configured |
+| `force_close_before_days_remain_expiry` | options, futures, futures_hedged | when any of those instruments is configured |
 | `hedge_strikes_away` | options | when any options instrument is configured |
+| `hedge_mode` | futures_hedged | when any futures_hedged instrument is configured: `strikes`, `pct` or `stop` (§7d) |
+| `hedge_otm_strikes` | futures_hedged, mode `strikes` only | when `hedge_mode` includes `strikes` |
+| `hedge_otm_pct` | futures_hedged, mode `pct` only | when `hedge_mode` includes `pct` |
 | `enable_long_sma_filter` | all | no, default `false` (§3) |
 | `long_sma_filter_period` | all, only when the filter is on | no, default `50` (§3) |
 | `enable_long_positions` | all | no, default `true` (§3) |
@@ -603,6 +653,7 @@ parameters:
 
 - The grid expands **per instrument**, using only the keys that apply to it. Keys that don't apply are dropped and identical combinations collapse into one run, so `hedge_strikes_away: [2, 4]` doesn't run every futures or spot test twice.
 - `long_sma_filter_period` is dropped where the filter is off: `enable_long_sma_filter: [false, true]` × `long_sma_filter_period: [50, 200]` gives 3 runs (off, on-50, on-200), not 4.
+- Each `hedge_mode` keeps only its own value key: `hedge_otm_strikes` only for `strikes`, `hedge_otm_pct` only for `pct`, neither for `stop`. `hedge_mode: [strikes, pct, stop]` × `hedge_otm_strikes: [2, 4]` × `hedge_otm_pct: [1, 2]` gives 2 + 2 + 1 = 5 hedge variants, not 12.
 - A combination with both `enable_long_positions` and `enable_short_positions` false could never trade, so it is dropped. `enable_long_positions: [true, false]` × `enable_short_positions: [true, false]` gives 3 runs (both, long only, short only). A grid where every combination has both directions off is rejected.
 - List values must be non-empty and contain no duplicates.
 - Every (instrument × combination) pair is one **sweep cell**, run independently with its own equity — no shared capital, no cross-instrument interaction.
@@ -616,6 +667,7 @@ Deterministic, built from the cell's applicable keys in a fixed order:
 - options: `tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1`
 - futures: `tf4h_sma7_atr24_mult3_dte14_fcbd1`
 - spot: `tf4h_sma7_atr24_mult3`
+- futures_hedged: `tf4h_sma7_atr24_mult3_dte14_fhs4_fcbd1` (`hedge_mode: strikes`, `hedge_otm_strikes: 4`), `…_dte14_fhp1.5_fcbd1` (`pct`, 1.5), `…_dte14_fhstop_fcbd1` (`stop`)
 - `stop_check_timeframe` other than `5m`: `_chk<tf>` after `mult`, e.g. `tf1h_sma7_atr24_mult3_chk15m_dte14_hedge4_fcbd1`. The default adds nothing, so existing `combo_id`s are unchanged. Spellings are normalised (`60m` → `1h`), so `[60m, 1h]` is one run.
 - filter on: `_lsma50` appended, e.g. `tf4h_sma7_atr24_mult3_lsma50`
 - one direction off: `_longonly` or `_shortonly` appended last, e.g. `tf4h_sma7_atr24_mult3_lsma50_longonly`. Both directions on adds nothing.
@@ -700,7 +752,7 @@ One row per signal (filled or skipped):
 
 - `combo_id`, `instrument`, `instrument_type`, `direction`, `entry_ts`, `exit_ts`
 - underlying `entry_price` (spot), `initial_stop`, `final_trailing_stop`
-- per-leg detail for up to two legs. `leg1_*` is the short leg of a spread, or the only leg of a futures or spot trade; `leg2_*` is the hedge leg (options only, `NA` otherwise). Each leg has `side` (buy/sell), `option_type`, `strike`, `expiry`, entry price and exit price (`NA` where a field doesn't apply, e.g. `strike` for futures)
+- per-leg detail for up to two legs. `leg1_*` is the short leg of a spread, the future of a `futures_hedged` trade, or the only leg of a futures or spot trade; `leg2_*` is the hedge leg (the bought option of a spread or of a `futures_hedged` trade, `NA` otherwise). Each leg has `side` (buy/sell), `option_type`, `strike`, `expiry`, entry price and exit price (`NA` where a field doesn't apply, e.g. `strike` for futures)
 - `lots`, `quantity` (`lots × units per lot`), `margin_required`, `equity_at_entry` (§7c)
 - `gross_pnl`, cost breakdown (brokerage, STT, transaction, SEBI, stamp duty, GST), `total_costs`, `net_pnl`
 - `worst_open_pnl` — lowest unrealised gross P&L while open (see "Mark-to-market drawdown")
@@ -771,11 +823,11 @@ The eleven drawdown-episode columns segment the same **closed-trade** equity cur
 | Key | Example | Applies to | Required | Purpose |
 |---|---|---|---|---|
 | `symbol` | `NIFTY` | all | yes | Matches `symbol` in the database |
-| `instrument_type` | `options` | all | yes | `options` / `futures` / `spot`: the execution vehicle |
+| `instrument_type` | `options` | all | yes | `options` / `futures` / `futures_hedged` / `spot`: the execution vehicle |
 | `starting_capital` | `300000` | all | yes | Capital base for equity, sizing and returns |
 | `lot_size` | `1` | all | yes | Lots per trade when dynamic sizing is off (shares, for spot) |
-| `contract_multiplier` | `65` | options, futures | yes | Units per lot |
-| `margin_pct` | `0.12` | futures | yes | Margin as a share of contract value (§7c) |
+| `contract_multiplier` | `65` | options, futures, futures_hedged | yes | Units per lot |
+| `margin_pct` | `0.12` | futures, futures_hedged | yes | Margin as a share of contract value (§7c) |
 | `max_lots` | `10` | all | no, no cap | Lot cap when dynamic sizing is on |
 
 Strategy parameters (`timeframe`, the SMA/ATR settings, the expiry settings, the SMA filter and the direction switches) are **not** instrument keys. They live in the `parameters` grid (§10).
@@ -852,5 +904,6 @@ v1 matches the original engine (`backtesting-sma`) except for:
     An exit at a session open is labelled `open_gap` instead of `trailing_stop`.
 12. **Entry signal ties (§3)** — a close exactly on the trigger line counts as "not above" / "not below" (the bot's `sma_cross`). The original carried the previous candle's side through a tie.
 13. **Re-entry at the exit boundary (§3)** — a cross whose signal candle ends exactly when a check candle's breach exits can enter at that moment. The original required the entry candle to start strictly after the exit. Affects `immediate`; `strict_reset` arming is unchanged.
+14. **Futures + option hedge (§7d)** — new `futures_hedged` instrument type and grid keys `hedge_mode`, `hedge_otm_strikes` and `hedge_otm_pct`. `run_config.csv` gains those three columns (`NA` for the other types); every other type's trades, `combo_id`s and costs are unchanged.
 
 **Checking v1 against the original:** up to commit `df42513` (changes 1–10), with sizing off, the filter off, `strict_reset` and the same parameters, options and futures trade logs matched the original trade for trade: same entries, exits, prices, P&L and costs. The original was run with one combo per config (change 8), and spot was excluded because its sizing changed. Changes 11–13 alter exits and entries by design, so `tests/test_oracle.py` is now skipped. Each difference between `df42513` and the current engine on the real data was traced to one of changes 11–13 (see `docs/TESTING.md`).

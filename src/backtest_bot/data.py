@@ -18,6 +18,9 @@ from backtest_bot.config import ConfigError
 BREACH_TIMEFRAME = "5m"
 DERIVATIVE_TABLES = {"options": "options", "futures": "futures"}
 EXPIRY_TABLES = {"options": "option_expiries", "futures": "future_expiries"}
+# Which derivative tables each instrument type trades (startup validation, §2).
+CONTRACT_KINDS = {"options": ("options",), "futures": ("futures",), "spot": (),
+                  "futures_hedged": ("futures", "options")}
 
 
 def connect_readonly(database_path: str) -> duckdb.DuckDBPyConnection:

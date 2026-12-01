@@ -55,6 +55,13 @@ class Signal:
     atr_at_crossover: float    # read at the crossover candle, never the entry candle
 
 
+def initial_stop(sig: Signal, atr_multiplier: float) -> float:
+    """The trailing stop's starting level (spec §4): entry reference ∓ ATR × multiplier."""
+    atr_dist = sig.atr_at_crossover * atr_multiplier
+    return (sig.entry_ref_price - atr_dist if sig.direction == LONG
+            else sig.entry_ref_price + atr_dist)
+
+
 class SignalBook:
     """Per-cell signal selection: eligibility, direction gating and re-entry arming."""
 

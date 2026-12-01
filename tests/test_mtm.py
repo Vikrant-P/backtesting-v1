@@ -63,7 +63,7 @@ def test_futures_marks_track_the_contract_price(market):
     assert D(1, 8, 10, 5) not in m
 
     assert r.worst_open_pnl == -500.0
-    costs = trade_costs("futures", [(200.0, 50, "buy"), (195.0, 50, "sell")]).total
+    costs = trade_costs([("futures", 200.0, 50, "buy"), ("futures", 195.0, 50, "sell")]).total
     assert res.mtm_curve[0] == (None, START)
     assert res.mtm_curve[-1] == (D(1, 8, 10, 5), START + r.net_pnl)
 

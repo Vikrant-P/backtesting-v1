@@ -31,14 +31,16 @@ A run is described by one YAML file. [`configs/example.yaml`](../configs/example
 | Key | Applies to | Required | Notes |
 |---|---|---|---|
 | `symbol` | all | yes | As in the database, e.g. `NIFTY` |
-| `instrument_type` | all | yes | `options`, `futures` or `spot` |
+| `instrument_type` | all | yes | `options`, `futures`, `futures_hedged` or `spot` |
 | `starting_capital` | all | yes | Capital base for equity, sizing and returns |
 | `lot_size` | all | yes | Lots per trade with sizing off (shares, for spot) |
-| `contract_multiplier` | options, futures | yes | Units per lot (use the lot size for the period tested) |
-| `margin_pct` | futures | yes | Margin as a share of contract value, 0 < x ≤ 1 |
+| `contract_multiplier` | options, futures, futures_hedged | yes | Units per lot (use the lot size for the period tested) |
+| `margin_pct` | futures, futures_hedged | yes | Margin as a share of contract value, 0 < x ≤ 1 |
 | `max_lots` | all | no | Lot cap with sizing on |
 
-Each (`symbol`, `instrument_type`) pair may appear once. Options, futures and spot on the same symbol can run together.
+Each (`symbol`, `instrument_type`) pair may appear once. Options, futures, futures_hedged and spot on the same symbol can run together.
+
+`futures_hedged` trades the future and buys a protective option on the futures expiry: a put on LONG, a call on SHORT (spec §7d). Margin per lot is `(margin_pct × future + option premium) × contract_multiplier`.
 
 ## The `parameters` grid
 
@@ -51,29 +53,38 @@ Each key takes one value or a list. The engine runs every combination.
 | `atr_period` | all | yes |
 | `atr_multiplier` | all | yes |
 | `stop_check_timeframe` | all | no (`5m`): the candle whose close is tested against the stop, `<N>m` or `<N>h`. A multiple of 5m; `timeframe` must be a whole multiple of it |
-| `days_to_expiry` | options, futures | when an options or futures instrument is configured |
-| `force_close_before_days_remain_expiry` | options, futures | as above |
+| `days_to_expiry` | options, futures, futures_hedged | when one of those instruments is configured |
+| `force_close_before_days_remain_expiry` | options, futures, futures_hedged | as above |
 | `hedge_strikes_away` | options | when an options instrument is configured |
+| `hedge_mode` | futures_hedged | when a futures_hedged instrument is configured: `strikes`, `pct` or `stop` |
+| `hedge_otm_strikes` | futures_hedged, mode `strikes` | when `hedge_mode` includes `strikes` |
+| `hedge_otm_pct` | futures_hedged, mode `pct` | when `hedge_mode` includes `pct` |
 | `enable_long_sma_filter` | all | no (`false`) |
 | `long_sma_filter_period` | all, filter on only | no (`50`) |
 | `enable_long_positions` | all | no (`true`) |
 | `enable_short_positions` | all | no (`true`) |
 
 - Each instrument expands only the keys that apply to it. For example, `hedge_strikes_away: [2, 4]` doesn't double the futures or spot runs.
+- `hedge_mode` picks the option strike for `futures_hedged`:
+  - `strikes`: `hedge_otm_strikes` listed strikes out of the money from ATM
+  - `pct`: the listed strike nearest `hedge_otm_pct` % out of the money from the entry price
+  - `stop`: the listed strike nearest the initial trailing stop
+
+  Each mode keeps only its own value key, so `hedge_mode: [strikes, pct, stop]` × `hedge_otm_strikes: [2, 4]` × `hedge_otm_pct: [1, 2]` gives 5 variants, not 12.
 - `long_sma_filter_period` is dropped where the filter is off. `enable_long_sma_filter: [false, true]` with `long_sma_filter_period: [50, 200]` gives 3 runs, not 4.
 - A combination with both `enable_long_positions` and `enable_short_positions` false is dropped, since it could never trade. `[true, false]` on both gives 3 runs: both directions, long only, short only.
 - Lists must be non-empty with no duplicates (`3` and `3.0` count as duplicates).
 - Grid keys that no configured instrument uses are ignored.
 - `backtest-bot run CONFIG --dry-run` prints the number of cells per instrument without running anything.
 
-`combo_id` is built from the applicable keys in a fixed order, e.g. `tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1`, with `_lsma50` appended when the filter is on, and `_longonly` or `_shortonly` appended when a direction is off.
+`combo_id` is built from the applicable keys in a fixed order, e.g. `tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1` (options) or `tf4h_sma7_atr24_mult3_dte14_fhs4_fcbd1` / `_fhp1.5_` / `_fhstop_` (futures_hedged), with `_lsma50` appended when the filter is on, and `_longonly` or `_shortonly` appended when a direction is off.
 
 ## Startup data validation
 
 Before anything runs, for every instrument and every timeframe it uses:
 
 - `cash` must cover the window at the signal timeframe and at `5m`
-- options and futures instruments: the derivative table and its expiry table must cover the window
+- options and futures instruments: the derivative table and its expiry table must cover the window; futures_hedged needs both derivative tables and both expiry tables
 
 Every problem is listed, and the run exits with code 2. Too little warm-up history before `start_date` is only a warning: the first signal is delayed.
 
