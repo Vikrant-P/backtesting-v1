@@ -19,9 +19,13 @@ SCRIPT = ROOT / "scripts" / "compare_with_original.py"
 DB = Path("/Volumes/micron1TB/options_data/duckDB/market_data.duckdb")
 OLD = Path("/Volumes/micron1TB/Trading/backtesting-sma/.venv/bin/backtest-bot")
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("RUN_ORACLE") != "1" or not DB.exists() or not OLD.exists(),
-    reason="set RUN_ORACLE=1 (needs the real DB and the original engine)")
+pytestmark = [
+    pytest.mark.skip(reason="v1 follows the live bot's stop timing since spec changes 11-13 "
+                            "and no longer matches the original; it matched at df42513"),
+    pytest.mark.skipif(
+        os.environ.get("RUN_ORACLE") != "1" or not DB.exists() or not OLD.exists(),
+        reason="set RUN_ORACLE=1 (needs the real DB and the original engine)"),
+]
 
 CASES = [
     ["--type", "options", "--timeframe", "4h"],

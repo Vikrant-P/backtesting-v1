@@ -96,6 +96,7 @@ class Summary:
     max_drawdown_mtm: float
     max_drawdown_mtm_pct: float
     worst_open_pnl: float | None
+    breaches_discarded: int
     sharpe: float | None
     sortino: float | None
     avg_trade_pnl: float | None
@@ -164,6 +165,7 @@ def summarize(result: CellResult, dynamic_sizing: bool) -> Summary:
         max_drawdown_mtm=max_drawdown(result.mtm_curve),
         max_drawdown_mtm_pct=max_drawdown_pct(result.mtm_curve),
         worst_open_pnl=min(worsts) if worsts else None,
+        breaches_discarded=sum(r.breaches_discarded or 0 for r in rows),
         sharpe=sharpe,
         sortino=sortino,
         avg_trade_pnl=(total_net / k) if k else None,

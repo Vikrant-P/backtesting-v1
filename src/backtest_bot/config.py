@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import re
 from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Annotated, Literal, Union
 
 import yaml
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -24,6 +26,49 @@ from pydantic import (
 )
 
 TIMEFRAMES = ("1h", "2h", "4h", "1d")
+BASE_BAR_MINUTES = 5           # the 5m cash bars every price check runs on
+SESSION_MINUTES = 375          # NSE regular session, 09:15–15:30 (one 1d candle)
+DEFAULT_STOP_CHECK = "5m"
+_CHECK_TF = re.compile(r"([1-9][0-9]*)(m|h)")
+
+
+def timeframe_minutes(tf: str) -> int:
+    """`1h` → 60, `15m` → 15, `1d` → one session (375). Raises ValueError otherwise."""
+    if tf == "1d":
+        return SESSION_MINUTES
+    m = _CHECK_TF.fullmatch(tf) if isinstance(tf, str) else None
+    if not m:
+        raise ValueError(f"invalid timeframe {tf!r}: use <N>m or <N>h, e.g. 5m, 15m, 1h")
+    n = int(m.group(1))
+    return n * 60 if m.group(2) == "h" else n
+
+
+def canonical_timeframe(tf: str) -> str:
+    """Shortest spelling: `60m` → `1h`, `90m` stays `90m`."""
+    minutes = timeframe_minutes(tf)
+    return f"{minutes // 60}h" if minutes % 60 == 0 else f"{minutes}m"
+
+
+def check_timeframe_problem(signal_tf: str, check_tf: str) -> str | None:
+    """Why `check_tf` can't check stops for `signal_tf`, or None (spec §4).
+
+    The check interval must be a whole number of base bars, and every signal-candle
+    boundary must be a check-candle boundary: the signal interval is a whole multiple
+    of the check interval. A 1d candle spans the whole session (09:15–15:30), whose
+    ends are always check boundaries, so any check interval up to a session fits it.
+    """
+    c = timeframe_minutes(check_tf)
+    if c % BASE_BAR_MINUTES:
+        return (f"stop_check_timeframe {check_tf} is not a whole multiple of the "
+                f"{BASE_BAR_MINUTES}m base bars (1m needs 1-minute bars, which this "
+                "engine doesn't load)")
+    s = timeframe_minutes(signal_tf)
+    if c > s:
+        return f"stop_check_timeframe {check_tf} is longer than timeframe {signal_tf}"
+    if signal_tf != "1d" and s % c:
+        return (f"timeframe {signal_tf} is not a whole multiple of "
+                f"stop_check_timeframe {check_tf}")
+    return None
 InstrumentType = Literal["options", "futures", "spot"]
 
 
@@ -103,6 +148,16 @@ Fraction = Annotated[float, Field(gt=0, le=1)]
 Timeframe = Literal["1h", "2h", "4h", "1d"]
 
 
+def _check_tf_ok(v: str) -> str:
+    timeframe_minutes(v)  # raises ValueError with the message
+    if v == "1d":
+        raise ValueError("stop_check_timeframe must be in minutes or hours, e.g. 5m, 15m, 1h")
+    return v
+
+
+CheckTimeframe = Annotated[str, AfterValidator(_check_tf_ok)]
+
+
 class _InstrumentBase(BaseModel):
     model_config = _STRICT
 
@@ -160,6 +215,7 @@ class Parameters(BaseModel):
     sma_period: _grid(PosInt)
     atr_period: _grid(PosInt)
     atr_multiplier: _grid(PosFloat)
+    stop_check_timeframe: _grid(CheckTimeframe) = DEFAULT_STOP_CHECK
     days_to_expiry: _grid(NonNegInt) | None = None
     force_close_before_days_remain_expiry: _grid(NonNegInt) | None = None
     hedge_strikes_away: _grid(PosInt) | None = None
@@ -228,6 +284,14 @@ class RunConfig(BaseModel):
                     problems.append(
                         f"parameters.{key} is required when an options or futures "
                         "instrument is configured")
+        for tf in p.values("timeframe"):
+            for chk in p.values("stop_check_timeframe"):
+                try:
+                    problem = check_timeframe_problem(tf, chk)
+                except ValueError:
+                    continue  # bad spelling: already reported on the key itself
+                if problem:
+                    problems.append(f"parameters: {problem}")
         if "options" in types and p.hedge_strikes_away is None:
             problems.append(
                 "parameters.hedge_strikes_away is required when an options "
@@ -251,7 +315,7 @@ class RunConfig(BaseModel):
 
 # Fixed key order: the expansion order and the combo_id order.
 _GRID_KEYS = ("timeframe", "sma_period", "atr_period", "atr_multiplier",
-              "days_to_expiry", "hedge_strikes_away",
+              "stop_check_timeframe", "days_to_expiry", "hedge_strikes_away",
               "force_close_before_days_remain_expiry",
               "enable_long_sma_filter", "long_sma_filter_period",
               "enable_long_positions", "enable_short_positions")
@@ -288,6 +352,7 @@ class Params:
     long_sma_filter_period: int | None = None
     enable_long_positions: bool = True
     enable_short_positions: bool = True
+    stop_check_timeframe: str = DEFAULT_STOP_CHECK   # last: keeps positional use stable
 
     @property
     def warmup_candles(self) -> int:
@@ -300,6 +365,8 @@ class Params:
     def combo_id(self) -> str:
         parts = [f"tf{self.timeframe}", f"sma{self.sma_period}",
                  f"atr{self.atr_period}", f"mult{fmt_num(self.atr_multiplier)}"]
+        if self.stop_check_timeframe != DEFAULT_STOP_CHECK:
+            parts.append(f"chk{self.stop_check_timeframe}")
         if self.days_to_expiry is not None:
             parts.append(f"dte{self.days_to_expiry}")
         if self.hedge_strikes_away is not None:
@@ -355,6 +422,7 @@ def expand_grid(cfg: RunConfig) -> list[Cell]:
             if not kv["enable_long_sma_filter"]:
                 kv["long_sma_filter_period"] = None
             kv["atr_multiplier"] = float(kv["atr_multiplier"])
+            kv["stop_check_timeframe"] = canonical_timeframe(kv["stop_check_timeframe"])
             seen.setdefault(Params(**kv), None)
         if not seen:
             problems.append(

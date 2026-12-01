@@ -8,7 +8,7 @@ import numpy as np
 
 from backtest_bot.data import Candles
 from backtest_bot.indicators import Indicators
-from backtest_bot.signals import LONG, SHORT, SignalBook, detect_crosses, sides
+from backtest_bot.signals import LONG, SHORT, Cross, SignalBook, detect_crosses
 
 NaN = float("nan")
 
@@ -17,18 +17,27 @@ def arr(*xs):
     return np.array(xs, dtype=float)
 
 
-def test_sides_tie_inherits_previous_side():
-    assert list(sides(arr(1, 3, 2, 2, 1), arr(2, 2, 2, 2, 2))) == [-1, 1, 1, 1, -1]
+def test_close_on_the_line_counts_as_not_above():
+    # above, exactly on the line, above → LONG on the third candle (the bot's sma_cross)
+    close, sma = arr(3, 2, 3, 3), arr(2, 2, 2, 2)
+    assert detect_crosses(close, sma, sma) == [Cross(LONG, 2)]
 
 
-def test_sides_nan_line_keeps_previous():
-    assert list(sides(arr(5, 5, 1), arr(NaN, 2, NaN))) == [0, 1, 1]
+def test_close_on_the_line_counts_as_not_below():
+    close, sma = arr(1, 2, 1, 1), arr(2, 2, 2, 2)
+    assert detect_crosses(close, sma, sma) == [Cross(SHORT, 2)]
 
 
-def test_tie_is_never_a_cross_by_itself():
+def test_landing_on_the_line_is_not_a_cross():
+    # below → on the line → below: no LONG (not above) and no SHORT (the tie isn't below)
+    close, sma = arr(1, 2, 2, 1, 1), arr(2, 2, 2, 2, 2)
+    assert detect_crosses(close, sma, sma) == [Cross(SHORT, 3)]
+
+
+def test_cross_through_the_line_still_fires():
     close, sma = arr(1, 2, 3, 2), arr(2, 2, 2, 2)
-    # 1<2 (-1), 2==2 inherits -1, 3>2 → LONG on index 2; the last candle can't signal.
-    assert detect_crosses(close, sma, sma) == [type(detect_crosses(close, sma, sma)[0])(LONG, 2)]
+    # 1 below, 2 on the line, 3 above → LONG on index 2; the last candle can't signal.
+    assert detect_crosses(close, sma, sma) == [Cross(LONG, 2)]
 
 
 def test_cross_needs_valid_line_on_both_candles():
@@ -119,12 +128,41 @@ def test_arming_candle_must_start_after_exit():
     assert (sig.direction, sig.crossover_index) == (LONG, 6)
 
 
-def test_cross_whose_entry_is_not_after_exit_is_ignored():
+def test_cross_whose_entry_is_before_exit_is_ignored():
     book, ts = book_for([99, 101, 99, 101, 101], mode="immediate")
-    book.next_signal()                 # LONG at 1, entry ts[2]
-    book.on_exit(LONG, ts[3])          # SHORT at 2 has entry ts[3]: not after the exit
+    book.next_signal()                          # LONG at 1, entry ts[2]
+    book.on_exit(LONG, ts[3] + timedelta(minutes=5))  # SHORT at 2 enters at ts[3] < exit
     sig = book.next_signal()
     assert sig.crossover_index == 3
+
+
+def test_cross_completing_at_the_exit_enters_at_the_exit():
+    # Exit at ts[3]; the SHORT on candle 2 completes at ts[3] (same date) and its
+    # entry candle starts at the exit: the bot tests the stop first, then the signal.
+    book, ts = book_for([99, 101, 99, 101, 101], mode="immediate")
+    book.next_signal()
+    book.on_exit(LONG, ts[3])
+    sig = book.next_signal()
+    assert (sig.direction, sig.crossover_index, sig.entry_ts) == (SHORT, 2, ts[3])
+
+
+def test_cross_from_an_earlier_date_does_not_enter_at_an_open_gap_exit():
+    # Candles 09:15 / 13:15 daily. A SHORT on day 1's 13:15 candle completes at day 1's
+    # close, while the position is still open; an open_gap exit at day 2's 09:15 must
+    # not take it, although its entry candle starts at the exit.
+    day = [T0, T0 + timedelta(hours=4)]
+    ts = day + [t + timedelta(days=1) for t in day] + [t + timedelta(days=2) for t in day]
+    close = arr(99, 101, 99, 101, 101, 101)
+    line = arr(*[100.0] * 6)
+    candles = Candles(ts, close, close + 5, close - 5, close)
+    book = SignalBook(candles, Indicators(line, None, line / 10, line, line), 0, T0,
+                      "immediate")
+    assert book.next_signal().crossover_index == 1       # LONG, entry ts[2]
+    book.on_exit(LONG, ts[2])                            # day 2 open; SHORT at 2 enters ts[3]
+    sig = book.next_signal()
+    assert (sig.direction, sig.crossover_index) == (SHORT, 2)
+    book.on_exit(SHORT, ts[4])                           # day 3 open
+    assert book.next_signal() is None                    # LONG at 3 completed on day 2
 
 
 def test_skip_rearms_and_moves_on():

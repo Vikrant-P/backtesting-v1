@@ -4,13 +4,14 @@ A backtester for an SMA-crossover strategy with an ATR trailing stop on NSE inst
 
 Every decision (SMA, ATR, trailing stop, entry, exit) comes from the underlying's spot candles. Option and futures prices are read only to record fills and P&L.
 
-v1 is a simpler rewrite of the original engine in `../backtesting-sma`. With sizing and the filter off, it matches the original trade for trade. It adds:
+v1 is a simpler rewrite of the original engine in `../backtesting-sma`. Its trailing stop, entry rule and re-entry follow the live bot (trading-bot-v4). It adds:
 
 - **Position sizing and margin** for every instrument type. Lots can be fixed, or sized from equity with an `insufficient_margin` check.
 - **An optional long-SMA trend filter**.
 - **One `parameters` grid** that runs every combination of the values listed.
 - **pydantic config validation** that reports every problem at once.
 - **Mark-to-market drawdown**: open positions are valued at every 5m bar close, alongside the closed-trade drawdown.
+- **Live-bot stop timing**: the stop is tested on `stop_check_timeframe` closes (default `5m`) before same-time ratchets. Session opens are tested (`open_gap`), and breaches on a day's last check candle are deferred to the next open (`breaches_discarded`).
 
 ## Quick start
 
@@ -55,6 +56,7 @@ parameters:                  # lists expand into every combination
   sma_period: [7, 14]
   atr_period: 24
   atr_multiplier: 3.0
+  stop_check_timeframe: 5m   # candle whose close is tested against the stop
   days_to_expiry: 14
   hedge_strikes_away: 4
   force_close_before_days_remain_expiry: 1
@@ -71,7 +73,8 @@ output/<run_id>/
   run_config.csv                                    every cell's full parameter set
   summary.csv                                       one row per cell: trades, skips, win rate,
                                                     P&L, costs, drawdowns (closed-trade and
-                                                    mark-to-market), Sharpe/Sortino
+                                                    mark-to-market), discarded breaches,
+                                                    Sharpe/Sortino
   <symbol>_<instrument_type>/<cell>_<combo_id>/trades.csv  one row per signal, filled or skipped
   <symbol>_<instrument_type>/<cell>_<combo_id>/equity.csv  equity after each closed trade
 ```
@@ -81,11 +84,10 @@ Exit codes: `0` success, `2` config or data-coverage problem, `1` runtime failur
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest -q                                      # ~7s, synthetic fixture DBs only
-RUN_ORACLE=1 .venv/bin/python -m pytest tests/test_oracle.py -q    # vs the original engine on the real DB (~10 min)
+.venv/bin/python -m pytest -q                                      # ~9s, synthetic fixture DBs only
 ```
 
-`scripts/compare_with_original.py` runs the original engine and v1 on the same single-combo config and diffs every trade field. Use it to check any change to signals, exits, fills or costs.
+`scripts/compare_with_original.py` diffs v1 against the original engine. v1 matched it trade for trade up to commit `df42513`. Since then it differs by design, because it follows the live bot's stop timing (spec changes 11–13). `tests/test_oracle.py` is therefore skipped.
 
 ## Documentation
 

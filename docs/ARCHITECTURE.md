@@ -45,17 +45,17 @@ graph LR
 
 ## The engine loop
 
-`engine.run_cell` makes one pass over the cell's 5m bars. For each bar:
+`engine.run_cell` makes one pass over the cell's 5m bars. Before the loop, `check_completions` marks the bars that complete a stop-check candle (`stop_check_timeframe`): each mark holds the candle's end and whether it is the date's last. The loop follows the live bot's event order. For each bar:
 
-1. **Ratchet.** Apply every signal candle that has completed by this bar's close: update the highest high or lowest low and tighten the stop. This happens before the bar is checked.
-2. **Open.** If a signal is pending and its entry candle has started, resolve the entry fill and size the position. If the fill can't be resolved, or sizing gives zero lots, record a skip and pick the next signal.
-3. **Check.** With a position open, run exactly one check: force-close, first bar of the day (open only), gap (open only), or the close.
+1. **Open.** If a signal is pending and its entry candle has started, resolve the entry fill and size the position. If the fill can't be resolved, or sizing gives zero lots, record a skip and pick the next signal.
+2. **Check.** With a position open: force-close on the last bar of the force-close day; else, on the date's first bar, the session open against the stop (`open_gap`); then, if this bar completes a check candle, that candle's close against the stop. A breach on the date's last check candle is only counted (`breaches_discarded`).
+3. **Ratchet.** Apply every signal candle that has completed by this bar's close: update the highest high or lowest low and tighten the stop. This happens **after** the breach test, so the tighter stop applies from the next check candle. Candles that completed earlier, which happens only after a data hole, are applied before the checks they precede in time.
 4. **Settle.** On an exit, resolve the exit fill, compute P&L and costs, record the result on the account and pick the next signal straight away.
 5. **Mark.** With no exit on this bar, value the open position at the bar's close: realised equity plus unrealised gross P&L. Options and futures load each held contract's minute closes once, when the position opens. Marks are buffered on the position and added to `CellResult.mtm_curve` only if the trade settles with P&L. Nothing reads them back during the loop.
 
 Trades settle inside the loop, so the account always knows its realised equity at the next entry. That is what dynamic sizing needs.
 
-`SignalBook.next_signal()` returns the first eligible cross whose entry candle starts after the last exit or skip. It applies warm-up, the window start, `strict_reset` arming and direction gating.
+`SignalBook.next_signal()` returns the first eligible cross whose entry candle starts after the last skip, or at or after the last exit. It starts at the exit only when its crossover candle completes at the exit (spec §3). It applies warm-up, the window start, `strict_reset` arming and direction gating.
 
 ## Look-ahead guarantees
 

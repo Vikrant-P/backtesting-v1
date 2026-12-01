@@ -5,8 +5,9 @@ The base world (sma_period 2, atr_period 1, atr_multiplier 1, warm-up 3):
 4h candles use open = close unless given, high = max(o,c)+5, low = min(o,c)-5,
 so every true range is 10 and ATR(1) = 10 while |Δclose| ≤ 5.
 
-  Jan 2 13:15, Jan 3 09:15/13:15   close 100   warm-up (SMA ties: no side yet)
-  Jan 6 09:15  close  97   SMA 98.5  → below
+  Jan 2 13:15, Jan 3 09:15/13:15   close 100, 101, 99   warm-up (the SHORT on
+                                      Jan 3 13:15 is before the window)
+  Jan 6 09:15  close  97   SMA 98    → below
   Jan 6 13:15  close 102   SMA 99.5  → above: LONG cross (ATR 10)
   Jan 7 09:15  open 103 close 103    entry candle: entry ref 103, initial stop 103-10 = 93
                                       completes 13:15: hh 108 → stop 98
@@ -24,6 +25,8 @@ from datetime import date, datetime, time
 import pytest
 
 from backtest_bot.costs import trade_costs
+from backtest_bot.engine import check_candle_bounds, check_completions
+from backtest_bot.metrics import summarize
 from conftest import Market, make_cfg, run_engine
 
 D = lambda m, d, h=0, mi=0: datetime(2020, m, d, h, mi)  # noqa: E731
@@ -38,7 +41,7 @@ SPOT = {"symbol": "NIFTY", "instrument_type": "spot", "starting_capital": 100000
 
 
 def base_candles(m: Market, overrides: dict | None = None) -> None:
-    closes = {D(1, 2, 13, 15): 100, D(1, 3, 9, 15): 100, D(1, 3, 13, 15): 100,
+    closes = {D(1, 2, 13, 15): 100, D(1, 3, 9, 15): 101, D(1, 3, 13, 15): 99,
               D(1, 6, 9, 15): 97, D(1, 6, 13, 15): 102, D(1, 7, 9, 15): 103,
               D(1, 7, 13, 15): 106}
     for day in WEEKDAYS:
@@ -127,29 +130,122 @@ def test_market_open_gap_exits_at_the_open(market):
     db = base_world(market, bars={date(2020, 1, 8): drop_at(D(1, 8, 9, 15), 104.0, open_=99.0)},
                     futures={D(1, 8, 9, 16): 196.0})
     r = one(run_engine(make_cfg(db, FUT))).rows[0]
-    assert (r.exit_ts, r.exit_reason) == (D(1, 8, 9, 15), "trailing_stop")
+    assert (r.exit_ts, r.exit_reason) == (D(1, 8, 9, 15), "open_gap")
     assert r.exit_prices == [196.0]
     assert r.gross_pnl == (196.0 - 200.0) * 50
 
 
-def test_first_bar_close_is_not_checked(market):
-    # The 09:15 bar closes at 100 (< stop) but only its open counts; 09:20 closes 100 → exit 09:25.
+def test_first_bar_open_not_beyond_but_close_beyond_exits_at_the_close(market):
+    # Jan 8 09:15 opens 104 (above the 101 stop) and closes 100: the open check passes,
+    # then the same bar's close completes the first check candle and breaches.
     db = base_world(market, bars={date(2020, 1, 8): drop_at(D(1, 8, 9, 15), 100.0)},
-                    futures={D(1, 8, 9, 25): 197.0})
+                    futures={D(1, 8, 9, 20): 197.0})
     r = one(run_engine(make_cfg(db, FUT))).rows[0]
-    assert r.exit_ts == D(1, 8, 9, 25)
+    assert (r.exit_ts, r.exit_reason, r.exit_prices) == (D(1, 8, 9, 20), "trailing_stop", [197.0])
 
 
-def test_intraday_gap_counts_and_checks_open(market):
+def test_intraday_gap_counts_but_gets_no_open_check(market):
     missing = {time(10, 0), time(10, 5), time(10, 10), time(10, 15), time(10, 20), time(10, 25)}
     def f(t):
-        return (104.0, 104.0) if t < D(1, 8, 10, 30) else (100.0, 104.0)
+        if t < D(1, 8, 10, 30):
+            return 104.0, 104.0
+        return (100.0, 104.0) if t == D(1, 8, 10, 30) else (100.0, 100.0)
     db = base_world(market, bars={date(2020, 1, 8): (f, missing)},
-                    futures={D(1, 8, 10, 30): 194.0})
+                    futures={D(1, 8, 10, 40): 194.0})
     r = one(run_engine(make_cfg(db, FUT))).rows[0]
-    # 09:55 → 10:30 is 35 minutes > 15: one gap, 30 missing minutes; the 10:30 open (100) breaches.
+    # 09:55 → 10:30 is 35 minutes > 15: one gap, 30 missing minutes. The 10:30 bar opens
+    # at 100 (beyond 101) but closes 104: a gap bar is tested on its close only. The
+    # 10:35 bar closes 100 → exit at 10:40.
     assert (r.data_gap_count, r.total_gap_minutes) == (1, 30)
-    assert (r.exit_ts, r.exit_prices) == (D(1, 8, 10, 30), [194.0])
+    assert (r.exit_ts, r.exit_reason, r.exit_prices) == (D(1, 8, 10, 40), "trailing_stop",
+                                                         [194.0])
+
+
+# --- stop check timing (spec §4, matching the live bot) -------------------------------
+
+def test_breach_test_uses_the_stop_before_a_ratchet_at_the_same_time(market):
+    # The entry candle completes at Jan 7 13:15 and moves the stop 93 → 98. The 13:10 bar
+    # (its check candle also ends 13:15) closes 97: beyond 98 only, so no exit. The next
+    # check candle (13:15 bar, close 97) is tested against 98 → exit at 13:20.
+    db = base_world(market, bars={date(2020, 1, 7): drop_at(D(1, 7, 13, 10), 97.0)},
+                    futures={D(1, 7, 13, 20): 194.0})
+    r = one(run_engine(make_cfg(db, FUT))).rows[0]
+    assert (r.exit_ts, r.exit_reason, r.final_trailing_stop) == (
+        D(1, 7, 13, 20), "trailing_stop", 98.0)
+    assert r.exit_prices == [194.0]
+
+
+def test_breach_on_the_last_check_candle_is_discarded_and_open_gap_decides(market):
+    # Jan 8's last bar closes 100 < 101: the market is closed when that candle completes,
+    # so no exit. Jan 9 opens at 100, still beyond the stop → open_gap at the open.
+    def jan9(t):
+        return (100.0, 102.0) if t == D(1, 9, 9, 15) else (102.0, 102.0)
+    db = base_world(market, bars={date(2020, 1, 8): drop_at(D(1, 8, 15, 25), 100.0),
+                                  date(2020, 1, 9): jan9},
+                    futures={D(1, 9, 9, 16): 193.0})
+    r = one(run_engine(make_cfg(db, FUT))).rows[0]
+    assert (r.exit_ts, r.exit_reason, r.exit_prices) == (D(1, 9, 9, 15), "open_gap", [193.0])
+    assert r.breaches_discarded == 1
+
+
+def test_breach_on_the_last_check_candle_keeps_the_position_if_the_open_recovers(market):
+    db = base_world(market, bars={date(2020, 1, 8): drop_at(D(1, 8, 15, 25), 100.0),
+                                  date(2020, 1, 9): 102.0},
+                    futures={D(1, 17, 15, 30): 190.0})
+    res = one(run_engine(make_cfg(db, FUT)))
+    r = res.rows[0]
+    assert (r.exit_ts, r.exit_reason) == (D(1, 17, 15, 30), "force_close")
+    assert r.breaches_discarded == 1
+    s = summarize(res, dynamic_sizing=False)
+    assert s.breaches_discarded == 1
+
+
+@pytest.mark.parametrize("check", [None, "5m"])
+def test_5m_check_is_the_default_and_a_mid_session_breach_is_unchanged(market, check):
+    # A breach on an ordinary mid-session 5m bar exits at that bar's close, as before.
+    db = base_world(market, bars={date(2020, 1, 8): drop_at(D(1, 8, 10, 0), 100.5)})
+    params = {} if check is None else {"stop_check_timeframe": check}
+    res = one(run_engine(make_cfg(db, FUT, params)))
+    assert res.cell.combo_id == "tf4h_sma2_atr1_mult1_dte7_fcbd1"
+    r = res.rows[0]
+    assert (r.exit_ts, r.exit_reason, r.final_trailing_stop) == (
+        D(1, 8, 10, 5), "trailing_stop", 101.0)
+
+
+def hourly_world(m: Market, jan7, futures: dict) -> str:
+    """1h candles 09:15…15:15. Jan 3: warm-up. Jan 6: 09:15 close 97 (below SMA 98),
+    10:15 close 102 → LONG (ATR 10); entry 11:15 at open 103, stop 93. The entry candle
+    (high 108) completes 12:15 → stop 98; later candles close 103 (ties, no signal)."""
+    closes = {datetime.combine(date(2020, 1, 3), time(h, 15)): c
+              for h, c in zip(range(9, 16), (100, 101, 99, 100, 101, 100, 99))}
+    closes[D(1, 6, 9, 15)] = 97
+    closes[D(1, 6, 10, 15)] = 102
+    for day in (date(2020, 1, 3), date(2020, 1, 6), date(2020, 1, 7), date(2020, 1, 8)):
+        for h in range(9, 16):
+            ts = datetime.combine(day, time(h, 15))
+            m.flat_candle(ts, closes.get(ts, 103), tf="1h")
+    m.bars(date(2020, 1, 6), 104.0).bars(date(2020, 1, 7), jan7).bars(date(2020, 1, 8), 104.0)
+    m.expiry("futures", EXPIRY)
+    m.future(D(1, 6, 11, 16), 200.0, EXPIRY).future(D(1, 8, 15, 30), 190.0, EXPIRY)
+    for ts, px in futures.items():
+        m.future(ts, px, EXPIRY)
+    return m.close()
+
+
+@pytest.mark.parametrize("check, exit_ts", [("15m", D(1, 7, 11, 30)), ("5m", D(1, 7, 10, 20))])
+def test_15m_check_with_1h_signal_tests_only_15m_closes(market, check, exit_ts):
+    # Jan 7: the 10:15 bar closes 97 (beyond the 98 stop) inside the 10:15–10:30 check
+    # candle, which closes back at 104. The 11:25 bar closes the 11:15–11:30 candle at 97.
+    def jan7(t):
+        if t in (D(1, 7, 10, 15), D(1, 7, 11, 25)):
+            return 104.0, 97.0
+        return 104.0, 104.0
+    db = hourly_world(market, jan7, {D(1, 7, 10, 20): 195.0, D(1, 7, 11, 30): 194.0})
+    cfg = make_cfg(db, FUT, {"timeframe": "1h", "stop_check_timeframe": check},
+                   end_date=date(2020, 1, 8))
+    r = one(run_engine(cfg)).rows[0]
+    assert (r.entry_ts, r.initial_stop, r.final_trailing_stop) == (D(1, 6, 11, 15), 93.0, 98.0)
+    assert (r.exit_ts, r.exit_reason) == (exit_ts, "trailing_stop")
 
 
 def test_force_close_day_before_expiry(tmp_path):
@@ -291,8 +387,9 @@ def test_options_not_enough_hedge_strikes(market):
 # --- re-entry timing (CHANGE 7) -------------------------------------------------------
 
 def test_immediate_reentry_opens_on_its_real_entry_bar(market):
-    """Exit on Jan 8's last bar (15:30) while Jan 8 13:15 crossed SHORT. The SHORT
-    must open on Jan 9 09:15 and its entry candle must feed the trailing stop."""
+    """Exit at Jan 8 15:15, before Jan 8's 13:15 candle (a SHORT cross) completes at
+    15:30. The SHORT must open on Jan 9 09:15 and its entry candle must feed the
+    trailing stop."""
     candles = {
         D(1, 8, 13, 15): (103, 108, 98, 103),   # SMA (106+103)/2 = 104.5 → SHORT cross, ATR 10
         **{datetime.combine(d, time(h, 15)): (100, 105, 95, 100)
@@ -301,26 +398,53 @@ def test_immediate_reentry_opens_on_its_real_entry_bar(market):
     base_candles(market, candles)
     for day in WEEKDAYS[2:]:
         if day == date(2020, 1, 8):
-            market.bars(day, drop_at(D(1, 8, 15, 25), 100.0))
+            market.bars(day, drop_at(D(1, 8, 15, 10), 100.0))
         elif day == date(2020, 1, 9):
             market.bars(day, lambda t: (100.0, 100.0) if t < D(1, 9, 13, 30) else (106.0, 106.0))
         else:
             market.bars(day, 104.0 if day < date(2020, 1, 8) else 100.0)
     market.expiry("futures", date(2019, 12, 26)).expiry("futures", EXPIRY)
     for ts, px in {D(1, 6, 9, 16): 190.0, D(1, 17, 15, 30): 190.0, D(1, 7, 9, 16): 200.0,
-                   D(1, 8, 15, 30): 196.0, D(1, 9, 9, 16): 196.0,
+                   D(1, 8, 15, 15): 196.0, D(1, 9, 9, 16): 196.0,
                    D(1, 9, 13, 35): 199.0}.items():
         market.future(ts, px, EXPIRY)
     db = market.close()
     res = one(run_engine(make_cfg(db, FUT, re_entry_mode="immediate")))
     first, second = res.rows
-    assert (first.exit_ts, first.exit_reason) == (D(1, 8, 15, 30), "trailing_stop")
+    assert (first.exit_ts, first.exit_reason) == (D(1, 8, 15, 15), "trailing_stop")
     assert second.direction == "SHORT"
     assert second.entry_ts == D(1, 9, 9, 15)
     assert second.initial_stop == 110.0               # open 100 + ATR 10
     assert second.final_trailing_stop == 105.0        # entry candle's low 95 + 10
     assert second.exit_ts == D(1, 9, 13, 35)          # 13:30 bar closes 106 > 105
     assert second.gross_pnl == (196.0 - 199.0) * 50
+
+
+def reentry_at_exit_world(m: Market) -> str:
+    """Jan 8 09:15 crosses SHORT (close 100 < SMA 103) and completes at 13:15, the same
+    moment the 13:10 bar's check candle (close 100 < stop 101) ends."""
+    candles = {D(1, 8, 9, 15): (106, 106, 96, 100), D(1, 8, 13, 15): (100, 105, 95, 100)}
+    return base_world(m, candles=candles,
+                      bars={date(2020, 1, 8): drop_at(D(1, 8, 13, 10), 100.0)},
+                      futures={D(1, 8, 13, 15): 196.0, D(1, 17, 15, 30): 190.0})
+
+
+def test_exit_and_cross_on_the_same_boundary_reenter_at_that_candle(market):
+    res = one(run_engine(make_cfg(reentry_at_exit_world(market), FUT,
+                                  re_entry_mode="immediate")))
+    first, second = res.rows
+    assert (first.exit_ts, first.exit_reason, first.final_trailing_stop) == (
+        D(1, 8, 13, 15), "trailing_stop", 101.0)    # tested before the 13:15 ratchet
+    assert (second.direction, second.entry_ts, second.entry_price) == (
+        "SHORT", D(1, 8, 13, 15), 100.0)
+    assert second.initial_stop == 110.0               # open 100 + ATR 10
+    assert second.fill.legs[0].entry_price == 196.0
+
+
+def test_strict_reset_does_not_reenter_at_the_exit_boundary(tmp_path):
+    db = reentry_at_exit_world(Market(tmp_path / "m.duckdb"))
+    res = one(run_engine(make_cfg(db, FUT)))
+    assert [r.direction for r in res.rows] == ["LONG"]
 
 
 def test_strict_reset_does_not_reenter_without_arming(market):
@@ -357,3 +481,34 @@ def test_cell_results_independent_of_other_cells(market):
     many = run_engine(make_cfg(db, FUT, {"atr_period": [1, 20]}))
     assert [r.net_pnl for r in many[0].rows] == [r.net_pnl for r in alone.rows]
     assert many[0].rows[0].initial_stop == alone.rows[0].initial_stop
+
+
+# --- stop-check candle grid (spec §4) -------------------------------------------------
+
+@pytest.mark.parametrize("ts, interval, bounds", [
+    (D(1, 8, 9, 15), 15, (555, 570)),      # 09:15–09:30
+    (D(1, 8, 9, 25), 15, (555, 570)),
+    (D(1, 8, 9, 30), 15, (570, 585)),
+    (D(1, 8, 15, 25), 60, (915, 930)),     # 15:15–15:30: cut at market close
+    (D(1, 8, 15, 25), 15, (915, 930)),
+    (D(1, 8, 18, 15), 5, (1095, 1100)),    # special session after the close
+    (D(1, 8, 15, 45), 60, (930, 975)),     # straddles the close: starts at 15:30
+])
+def test_check_candle_bounds(ts, interval, bounds):
+    assert check_candle_bounds(ts, interval) == bounds
+
+
+def test_check_completions_last_bar_and_last_of_date():
+    from backtest_bot.data import Candles
+    import numpy as np
+    ts = [D(1, 8, 9, 15), D(1, 8, 9, 20), D(1, 8, 9, 30),   # 09:25 missing
+          D(1, 8, 15, 15), D(1, 8, 15, 20),                  # last bar 15:20, not 15:25
+          D(1, 9, 9, 15)]
+    z = np.zeros(len(ts))
+    out = check_completions(Candles(ts, z, z, z, z), 15)
+    assert out[0] is None                                    # 09:20 is in the same candle
+    assert (out[1].end, out[1].last) == (D(1, 8, 9, 30), False)  # completes without 09:25
+    assert (out[2].end, out[2].last) == (D(1, 8, 9, 45), False)  # next bar is later
+    assert out[3] is None
+    assert (out[4].end, out[4].last) == (D(1, 8, 15, 30), True)  # ends at market close
+    assert (out[5].end, out[5].last) == (D(1, 9, 9, 30), True)   # no next bar

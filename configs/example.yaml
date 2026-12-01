@@ -15,6 +15,7 @@ data_lookahead: 1             # minutes to look forward for an option/futures pr
                               # skipping the trade; >= 1 needed on this data (derivative
                               # minute rows start at 09:16, cash candles at 09:15)
 max_data_gap_minutes: 15      # a same-day jump between 5m bars larger than this is a gap
+                              # (counted on the trade for review; no special stop test)
 cost_model_enabled: true      # Zerodha brokerage, STT, transaction, SEBI, stamp duty, GST
 
 re_entry_mode: strict_reset   # (optional) [strict_reset] or immediate
@@ -86,6 +87,9 @@ parameters:
   sma_period: [ 7 ]
   atr_period: 24
   atr_multiplier: [ 1.5 ]                      # trailing stop distance = ATR × this
+  stop_check_timeframe: 5m                  # (optional) [5m] candle whose close is tested against
+                                            #   the stop: 5m, 15m, 30m, 1h, ... A multiple of 5m;
+                                            #   timeframe must be a whole multiple of it
   days_to_expiry: 8                        # options, futures: nearest expiry at least this many
   # calendar days after entry
   force_close_before_days_remain_expiry: 1  # options, futures: force-close this many calendar

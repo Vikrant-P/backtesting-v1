@@ -17,7 +17,7 @@ A run is described by one YAML file. [`configs/example.yaml`](../configs/example
 | `database_path` | yes | | DuckDB file, opened read-only |
 | `start_date`, `end_date` | yes | | Backtest window; `start_date` must be before `end_date`. The end date's candles are included |
 | `data_lookahead` | yes | | Minutes to look forward for a derivative price (≥ 0). **Use ≥ 1 on the real data:** option and futures minute rows start at 09:16 while cash candles open at 09:15 |
-| `max_data_gap_minutes` | yes | | A same-day jump between 5m bars larger than this is a gap (≥ 0) |
+| `max_data_gap_minutes` | yes | | A same-day jump between 5m bars larger than this is a gap (≥ 0). Counted on the trade for review only |
 | `cost_model_enabled` | yes | | Zerodha charges on or off |
 | `re_entry_mode` | no | `strict_reset` | `strict_reset` or `immediate` |
 | `dynamic_position_sizing` | no | `false` | Size lots from equity, with a margin check |
@@ -50,6 +50,7 @@ Each key takes one value or a list. The engine runs every combination.
 | `sma_period` | all | yes |
 | `atr_period` | all | yes |
 | `atr_multiplier` | all | yes |
+| `stop_check_timeframe` | all | no (`5m`): the candle whose close is tested against the stop, `<N>m` or `<N>h`. A multiple of 5m; `timeframe` must be a whole multiple of it |
 | `days_to_expiry` | options, futures | when an options or futures instrument is configured |
 | `force_close_before_days_remain_expiry` | options, futures | as above |
 | `hedge_strikes_away` | options | when an options instrument is configured |

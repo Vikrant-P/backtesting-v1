@@ -259,3 +259,52 @@ def test_cell_number_width_grows_past_999():
     cells = _cells([FUTURES], sma_period=list(range(2, 1002)))
     assert cells[0].folder_name.startswith("0001_")
     assert cells[-1].folder_name.startswith("1000_")
+
+
+# --- stop_check_timeframe ------------------------------------------------------------
+
+def test_stop_check_timeframe_defaults_to_5m_and_is_a_grid_key():
+    cfg = parse_config(make_cfg(parameters={"timeframe": "1h",
+                                            "stop_check_timeframe": ["5m", "15m", "60m"]}))
+    cells = expand_grid(cfg)
+    assert [c.params.stop_check_timeframe for c in cells] == ["5m", "15m", "1h"]
+    assert [c.combo_id for c in cells] == [
+        "tf1h_sma2_atr1_mult1_dte7_fcbd1",           # the default adds nothing
+        "tf1h_sma2_atr1_mult1_chk15m_dte7_fcbd1",
+        "tf1h_sma2_atr1_mult1_chk1h_dte7_fcbd1",
+    ]
+    default = expand_grid(parse_config(make_cfg()))
+    assert default[0].params.stop_check_timeframe == "5m"
+
+
+def test_stop_check_spellings_collapse_to_one_cell():
+    cells = expand_grid(parse_config(make_cfg(parameters={
+        "timeframe": "1h", "stop_check_timeframe": ["60m", "1h"]})))
+    assert len(cells) == 1 and cells[0].params.stop_check_timeframe == "1h"
+
+
+@pytest.mark.parametrize("timeframe, check, needle", [
+    ("1h", "1m", "not a whole multiple of the 5m base bars"),
+    ("1h", "7m", "not a whole multiple of the 5m base bars"),
+    ("1h", "45m", "timeframe 1h is not a whole multiple of stop_check_timeframe 45m"),
+    ("1h", "2h", "stop_check_timeframe 2h is longer than timeframe 1h"),
+    ("4h", "5minute", "invalid timeframe '5minute'"),
+    ("4h", "1d", "stop_check_timeframe must be in minutes or hours"),
+])
+def test_stop_check_timeframe_validation(timeframe, check, needle):
+    found = problems(make_cfg(parameters={"timeframe": timeframe,
+                                          "stop_check_timeframe": check}))
+    assert any(needle in p for p in found), found
+
+
+def test_stop_check_timeframe_is_checked_against_every_signal_timeframe():
+    found = problems(make_cfg(parameters={"timeframe": ["1h", "4h"],
+                                          "stop_check_timeframe": ["15m", "2h"]}))
+    assert found == ["parameters: stop_check_timeframe 2h is longer than timeframe 1h"]
+
+
+@pytest.mark.parametrize("check", ["5m", "15m", "25m", "75m", "1h", "2h"])
+def test_daily_signal_accepts_any_check_within_a_session(check):
+    cfg = parse_config(make_cfg(parameters={"timeframe": "1d",
+                                            "stop_check_timeframe": check}))
+    assert expand_grid(cfg)[0].params.stop_check_timeframe == check

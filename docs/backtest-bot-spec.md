@@ -168,6 +168,7 @@ Before any run starts, validate for every configured instrument and every `timef
 - rows exist in `cash` at that signal timeframe **and** at `5m`, covering `start_date`–`end_date`
 - for `options`/`futures` instruments (per `instrument_type`): rows exist in the derivative table covering the same range, and the relevant expiry table has entries covering the range. **Spot instruments check `cash` only** — no derivative-table or expiry-table validation applies
 - every signal timeframe is ≥ 1h
+- every `stop_check_timeframe` fits every signal timeframe in the grid (§4). This is checked with the config, before the database is opened
 - warm-up history before `start_date` (§11) is checked too, but a shortage is only a **warning** that delays the first eligible signal, never a failure
 
 On failure, abort before any run starts with one message listing every problem found (not just the first) — rather than discovering it partway through a long sweep.
@@ -230,8 +231,11 @@ With the filter on, a LONG needs the close above **both** SMAs and a SHORT needs
 | Long | Close crosses **above** the long trigger line | Open **bull put spread** | **Buy** futures contract | **Buy** |
 | Short | Close crosses **below** the short trigger line | Open **bear call spread** | **Short** futures contract | **Short** |
 
-- A candle's **side** of a line is above if `close > line` and below if `close < line`. An **exact tie inherits the previous candle's side**, so a close equal to the line is never a cross by itself.
-- A cross requires the **previous** candle to be on the opposite side, with non-`NaN` line values on both candles. If price is already on one side at the start of the evaluation window, no signal fires until an actual cross occurs.
+- The rule is the live bot's `sma_cross` (trading-bot-v4). On candle `t`:
+  - **LONG:** `close[t-1] <= long_line[t-1]` and `close[t] > long_line[t]`
+  - **SHORT:** `close[t-1] >= short_line[t-1]` and `close[t] < short_line[t]`
+- A close **exactly on the line** counts as "not above" for LONG and "not below" for SHORT. So closes above, on, and then above the line give a LONG on the third candle. Landing on the line is never a cross by itself.
+- Both line values must be non-`NaN` on both candles. If price is already on one side at the start of the evaluation window, no signal fires until an actual cross occurs.
 - LONG and SHORT can never fire on the same candle — a close can't be above `max(SMA, FILTER_SMA)` and below `min(SMA, FILTER_SMA)` at once.
 - A cross on the last candle of the data is dropped: there is no next candle to enter on.
 - **Entry is taken at the next candle's open** after the crossing candle closes. "Next candle" means the next row in the data (which may be the next trading day's first candle), never timestamp arithmetic.
@@ -286,11 +290,11 @@ A signal that passes these checks can still be skipped at entry: `no_data_entry`
 
 `re_entry_mode` (top-level, default `strict_reset`) decides which signal may open the next position after an exit:
 
-- **`immediate`:** the first signal whose crossover candle closes after the exit, in either direction.
+- **`immediate`:** the first signal whose crossover candle completes at or after the exit, in either direction.
 - **`strict_reset`:** after a LONG exits, the strategy is **unarmed** until a candle that starts after the exit closes strictly **below the long trigger line**. After a SHORT exits, until one closes strictly **above the short trigger line**. That arming candle's own signal (if any) is ignored; the next signal after it fires, in either direction. With the filter off this means "price must close back across the SMA, then cross again".
 - **After a skipped entry** (`no_data_entry`, `insufficient_margin`): armed again immediately in both modes. A skip never opened a position, so there is nothing to reset from.
 
-Precise selection rule, used by both modes: after an exit at `exit_ts`, the next position comes from the first cross (in candle order) whose **entry candle starts after `exit_ts`** and which passes eligibility. For `strict_reset`, the arming candle must also start strictly after `exit_ts`, come before the crossover candle, and close strictly beyond the trigger line (an exact tie does not arm). After a skip or a direction-disabled signal, the next candidate's entry candle must start after the skipped signal's entry candle. Direction-disabled signals are counted only while flat and armed.
+Precise selection rule, used by both modes: after an exit at `exit_ts`, the next position comes from the first cross (in candle order) whose **entry candle starts at or after `exit_ts`** and which passes eligibility. An entry candle starting exactly at `exit_ts` qualifies only when its crossover candle completes at `exit_ts`, i.e. both candles are on the same date. The live bot tests the stop before it evaluates a signal candle that ends at the same moment. So a breach on the check candle ending 13:15 exits, and a cross on the signal candle ending 13:15 enters at the 13:15 open. A cross on the previous day's last candle completed while the position was still open. It does not enter after an `open_gap` exit at today's open. For `strict_reset`, the arming candle must also start strictly after `exit_ts`, come before the crossover candle, and close strictly beyond the trigger line (an exact tie does not arm). After a skip or a direction-disabled signal, the next candidate's entry candle must start after the skipped signal's entry candle. Direction-disabled signals are counted only while flat and armed.
 
 The engine picks the next signal as soon as the account is flat (straight after an exit or a skip), so every entry opens on its own entry candle's first 5m bar.
 
@@ -319,9 +323,11 @@ Short:
 
 - Uses candle **highs/lows** (standard Chandelier Exit convention), not closes.
 - **Initial stop at entry:** `entry_price ∓ (ATR × multiplier)`, where both `entry_price` (underlying's entry-candle open) and `ATR` (as of the crossover candle) follow §3.
-- `highest_high_since_entry` / `lowest_low_since_entry` include the entry candle once it closes, and **ratchet only on completed signal-timeframe candles**.
-- ATR period configurable per instrument (default `24`); multiplier configurable per instrument.
+- `highest_high_since_entry` / `lowest_low_since_entry` start at −∞ / +∞. They include the entry candle once it closes, and **ratchet only on completed signal-timeframe candles**, each with that candle's own ATR. The stop never loosens. A candle whose ATR is `NaN` changes nothing.
+- This is the live bot's `chandelier_since_entry` stop. The ATR is Wilder's, `talib.ATR(high, low, close, atr_period)` on signal-timeframe candles. True range uses the previous candle's close, also across sessions.
+- ATR period and multiplier are grid keys (§10).
 - Indicators computed with **ta-lib**; other libraries fine elsewhere.
+- **Indicator window:** the bot computes each candle's ATR from at most the last `indicator_window_candles` (default 500) signal candles. The backtester uses its whole loaded series, starting `warmup_candles` before `start_date` (§11). The two agree whenever the series is shorter than the window. Beyond 500 candles, Wilder smoothing has shrunk the start-up difference by `((atr_period − 1)/atr_period)^476`, about 2·10⁻⁹ for `atr_period 24`. The window is therefore not modelled. What still differs near `start_date` is the warm-up length: 72 candles here, against up to 500 in the bot.
 
 ### Dual-timeframe evaluation
 
@@ -331,40 +337,41 @@ The stop **level** and the stop **check** run on different timeframes:
 |---|---|---|
 | ATR calculation | Signal timeframe (e.g. 4h) | A 5-min ATR gives a stop ~10× tighter — instant stop-outs |
 | `highest_high` / `lowest_low` since entry | Signal timeframe (e.g. 4h) | Stop level ratchets slowly and predictably |
-| **Breach check** | **5-min candle close** | Waiting for a 4h close would delay exits by 2–3 hours |
+| **Breach check** | **`stop_check_timeframe` candle close** (default `5m`) | Waiting for a 4h close would delay exits by 2–3 hours |
 
-Both series read from `cash`, at the configured `timeframe` and at `5m`. **Net effect: a slow-moving stop level, checked frequently.**
+**Net effect: a slow-moving stop level, checked frequently.** The timing below matches the live bot (trading-bot-v4, stop type `chandelier_since_entry`).
 
-Exit fires when a **5-min close of the underlying** is beyond the trail stop. The exit fill timestamp is that 5-min bar's close time; option/futures exit prices are resolved at that timestamp via `data_lookahead`.
+### Stop-check candles — `stop_check_timeframe`
 
-### Market-open gap
-
-At the first `5m` bar of each trading day, check that bar's **open** against the stored trail stop. If already breached, exit at that open price. From the second `5m` bar onward, revert to normal 5-min-close checks.
-
-### Intraday data gaps — `max_data_gap_minutes`
-
-If `5m` bars are missing while a position is open, the engine would otherwise step straight across the hole and never see a stop breach that occurred inside it — silently overstating results.
-
-- Config: `max_data_gap_minutes` (e.g. `15`).
-- While a position is open, if the next `5m` bar's timestamp is further than `max_data_gap_minutes` after the previous bar's, treat it as a **gap**.
-- Normal session boundaries (15:30 → next day 09:15, weekends, exchange holidays) are **not** gaps — those are covered by the market-open rule above.
-- On the first bar after a gap, check its **open** against the stored stop and exit at that price if breached. Same code path as the market-open rule.
-- Record `data_gap_count` and `total_gap_minutes` on the trade row so affected trades can be filtered or discounted during review.
+- A grid key (§10), default `5m`. Written `<N>m` or `<N>h` (`5m`, `15m`, `30m`, `1h`, …).
+- It must be a whole multiple of the 5m base bars. `1m` would need 1-minute bars, which the engine does not load. The signal `timeframe` must be a whole multiple of it, so every signal-candle boundary is also a check-candle boundary. A `1d` candle spans the whole session, and its ends are always check boundaries, so any check interval up to a session fits it.
+- Check candles are built from the 5m bars on the same grid as the signal candles. Boundaries fall at 09:15 + k × interval, plus 15:30 (market close) and midnight. A candle never spans midnight or the close, and a candle with no bars does not exist. OHLC is the first open, the highest high, the lowest low and the last close; only the close is tested.
+- A check candle **completes on its last bar**: the next bar is in a later check candle, on another date, or there is no next bar. Its **end** is the grid boundary, which is also the exit timestamp of a breach.
+- It is the **date's last check candle** when it ends at 15:30 or holds the date's last bar.
 
 ### Bar-by-bar mechanics
 
-The breach series is the `5m` cash bars from `start_date` through `end_date`. A bar with timestamp `ts` closes at `ts + 5 min`. Trading days are the dates present in this series; there is no holiday calendar.
+The bar series is the `5m` cash bars from `start_date` through `end_date`. A bar with timestamp `ts` closes at `ts + 5 min`. Trading days are the dates present in this series; there is no holiday calendar.
 
-**Signal candle completion.** A signal candle completes at the next candle's `ts` when that candle is on the same date (a 09:15 4h candle completes at 13:15). Otherwise it completes at the close of that date's last 5m bar (normally 15:30). A date with no 5m bars never completes. A completed candle is applied at the first 5m bar whose close time is at or after its completion, **before** that bar is checked, so the bar is checked against the updated stop. The ratchet uses the completed candle's own ATR; if that ATR is `NaN`, the stop, highest high and lowest low are carried unchanged.
+**Signal candle completion.** A signal candle completes at the next candle's `ts` when that candle is on the same date (a 09:15 4h candle completes at 13:15). Otherwise it completes at the close of that date's last 5m bar (normally 15:30). A date with no 5m bars never completes.
 
-**Checks.** While a position is open, each 5m bar (including the bar it opens on) runs exactly one of these, in order:
+**Per bar, while a position is open** (including the bar it opens on), in this order:
 
-1. **Force-close** (§8): the last bar of a date on or after the force-close day. Exit at the bar's close, stamped at its close time.
-2. **First bar of a date:** check the **open** only. Exit at the open, stamped at the bar's own `ts`.
-3. **Gap:** same date and `ts − previous ts > max_data_gap_minutes`. Add 1 to `data_gap_count` and `(ts − previous ts) − 5` minutes to `total_gap_minutes`, then check the open only, as in 2. A session boundary is any change of date.
-4. Otherwise check the **close**. Exit at the close, stamped at the bar's close time.
+1. **Force-close** (§8): the last bar of a date on or after the force-close day. Exit at the bar's close, stamped at its close time. Nothing else runs on that bar.
+2. **Open check**, on the date's first bar only. Compare the session open (this bar's open) with the current stop. If it is strictly beyond the stop (LONG: `open < stop`, SHORT: `open > stop`), exit at that open, stamped at the bar's `ts`, with reason **`open_gap`**. Otherwise carry on to step 3 on the same bar: the first bar's close is tested too.
+3. **Breach test**, only if this bar completes a check candle. Test that candle's close against the stop **before** any signal candle completing at the same time ratchets it. The test is strict: LONG `close < stop`, SHORT `close > stop`. A close equal to the stop is not a breach.
+   - On the **date's last check candle**: no exit. The bot can't exit then, because the market is no longer live when that candle completes. The breach is counted in `breaches_discarded`, and the next session's open check (step 2) decides.
+   - Otherwise exit at the check candle's close, stamped at its end, with reason `trailing_stop`.
+4. **Ratchet**: apply every signal candle that has completed by this bar's close. This happens **after** the breach test, so a tighter stop applies from the next check candle. Ties follow the bot's event order: session open, then check candle, then ratchet. A signal candle that completed before this bar started is applied before step 1. This happens only after a hole in the 5m data. One that completed before the check candle's end is applied before step 3.
 
-A breach is strict: a price exactly equal to the stop is not a breach.
+Example (`1h` signal, `5m` check): the 12:15 1h candle completes at 13:15 and moves a LONG stop from 98 to 100. The 13:10 bar closes at 99. That close is tested against 98, so there is no exit. The 13:15 bar closes at 99, and that is tested against 100: exit at 13:20.
+
+With `stop_check_timeframe: 15m` and a `1h` signal, only the closes of the 09:15–09:30, 09:30–09:45, … candles are tested. A 5m close beyond the stop inside a 15m candle does not exit if the candle closes back inside.
+
+### Intraday data gaps — `max_data_gap_minutes`
+
+- While a position is open, a same-date jump between consecutive 5m bars larger than `max_data_gap_minutes` is a **gap**. It adds 1 to `data_gap_count` and `(ts − previous ts) − 5` minutes to `total_gap_minutes` on the trade row, so affected trades can be filtered or discounted during review.
+- A bar after a gap gets **no special test**. It goes through the breach test (step 3) like any other bar. Session boundaries (any change of date) are not gaps; the open check covers them.
 
 ---
 
@@ -440,7 +447,7 @@ Both legs are closed together at the same timestamp when the trailing stop trigg
 `instrument_type: spot` trades the underlying itself — there is no derivative leg and no contract chain. Both fill prices are values the engine has already frozen:
 
 - **Entry fill = the entry-candle open** (`EntryIntent.entry_ref_price`, §3) — identical, by construction, to the price the initial stop is computed from.
-- **Exit fill = the breaching 5m bar's close** (`ClosedPosition.exit_price`, §4); a gap-through-stop exit fills at the market-open bar's open per §4, with spot-native prices. **No `data_lookahead` lookup occurs on the spot path** (no derivative row to resolve).
+- **Exit fill = the breaching check candle's close** (§4), or the session open for an `open_gap` exit, with spot-native prices. **No `data_lookahead` lookup occurs on the spot path** (no derivative row to resolve).
 
 ### Sizing
 
@@ -583,6 +590,7 @@ parameters:
 | `sma_period` | all | yes |
 | `atr_period` | all | yes |
 | `atr_multiplier` | all | yes |
+| `stop_check_timeframe` | all | no, default `5m` (§4) |
 | `days_to_expiry` | options, futures | when any options/futures instrument is configured |
 | `force_close_before_days_remain_expiry` | options, futures | when any options/futures instrument is configured |
 | `hedge_strikes_away` | options | when any options instrument is configured |
@@ -608,6 +616,7 @@ Deterministic, built from the cell's applicable keys in a fixed order:
 - options: `tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1`
 - futures: `tf4h_sma7_atr24_mult3_dte14_fcbd1`
 - spot: `tf4h_sma7_atr24_mult3`
+- `stop_check_timeframe` other than `5m`: `_chk<tf>` after `mult`, e.g. `tf1h_sma7_atr24_mult3_chk15m_dte14_hedge4_fcbd1`. The default adds nothing, so existing `combo_id`s are unchanged. Spellings are normalised (`60m` → `1h`), so `[60m, 1h]` is one run.
 - filter on: `_lsma50` appended, e.g. `tf4h_sma7_atr24_mult3_lsma50`
 - one direction off: `_longonly` or `_shortonly` appended last, e.g. `tf4h_sma7_atr24_mult3_lsma50_longonly`. Both directions on adds nothing.
 
@@ -695,11 +704,12 @@ One row per signal (filled or skipped):
 - `lots`, `quantity` (`lots × units per lot`), `margin_required`, `equity_at_entry` (§7c)
 - `gross_pnl`, cost breakdown (brokerage, STT, transaction, SEBI, stamp duty, GST), `total_costs`, `net_pnl`
 - `worst_open_pnl` — lowest unrealised gross P&L while open (see "Mark-to-market drawdown")
-- `exit_reason` — `trailing_stop` or `force_close` for a closed trade; `no_data_entry`, `no_data_exit` or `insufficient_margin` for a skip (§2, §7c)
+- `exit_reason` — `trailing_stop` (a check-candle close beyond the stop), `open_gap` (a session open beyond the stop) or `force_close` for a closed trade; `no_data_entry`, `no_data_exit` or `insufficient_margin` for a skip (§2, §7c)
 - A spot position still open at the end of data gets no row (§8); it is counted in the summary's `open_at_end`.
 
 Rendering: `NA` for a missing value, `true`/`false` for booleans, ISO timestamps (`2021-03-04T09:15:00`), and Python `repr` for floats. Rows are in entry order.
 - `data_gap_count`, `total_gap_minutes`
+- `breaches_discarded` — check-candle closes beyond the stop that were not acted on because they fell on a date's last check candle (§4)
 - `NA` in price/P&L fields where a leg could not be resolved or the signal was skipped
 
 ### `equity.csv`
@@ -708,7 +718,7 @@ Cumulative capital after each closed trade, for that combo/instrument.
 
 ### `summary.csv`
 
-One row per (instrument × combo), starting with its `cell` number: total trades (trade rows), filled trades, `NA` trades (`no_data_entry` + `no_data_exit`), `insufficient_margin` skips, `open_at_end`, long/short signals ignored because the direction is disabled, highest `margin_required` (the most capital any one trade needed), win rate, total net P&L, total costs, max drawdown, `max_drawdown_mtm`, `max_drawdown_mtm_pct`, `worst_open_pnl`, Sharpe, Sortino, average trade P&L, average holding period, followed by the drawdown-episode columns: the top-8 drawdown percentages `drawdown_1_pct` through `drawdown_8_pct` (deepest first, `0.0`-padded when fewer than eight episodes), the average drawdown percentage `average_drawdown_pct`, and the maximum and average drawdown duration in hours `max_drawdown_duration_hours` / `avg_drawdown_duration_hours`.
+One row per (instrument × combo), starting with its `cell` number: total trades (trade rows), filled trades, `NA` trades (`no_data_entry` + `no_data_exit`), `insufficient_margin` skips, `open_at_end`, long/short signals ignored because the direction is disabled, highest `margin_required` (the most capital any one trade needed), win rate, total net P&L, total costs, max drawdown, `max_drawdown_mtm`, `max_drawdown_mtm_pct`, `worst_open_pnl`, `breaches_discarded` (summed over the cell's trades), Sharpe, Sortino, average trade P&L, average holding period, followed by the drawdown-episode columns: the top-8 drawdown percentages `drawdown_1_pct` through `drawdown_8_pct` (deepest first, `0.0`-padded when fewer than eight episodes), the average drawdown percentage `average_drawdown_pct`, and the maximum and average drawdown duration in hours `max_drawdown_duration_hours` / `avg_drawdown_duration_hours`.
 
 #### Drawdown episode semantics
 
@@ -833,5 +843,14 @@ v1 matches the original engine (`backtesting-sma`) except for:
 8. **Warm-up per cell (§11)** — the original started every combo's signal series at the largest warm-up of all combos on that timeframe, so a combo's ATR depended on the rest of the grid. v1 starts each cell's series at its own warm-up.
 9. **`no_data_exit` label (§12)** — the original wrote `trailing_stop`/`force_close` in `exit_reason` on exit-side skips; v1 writes `no_data_exit`. `combo_id` numbers use the shortest form (`3`, `2.5`) rather than 6 significant digits.
 10. **Mark-to-market drawdown (§12)** — new `max_drawdown_mtm`, `max_drawdown_mtm_pct` and `worst_open_pnl` columns. The original reported closed-trade drawdown only; that column is unchanged.
+11. **Stop timing matches the live bot (§4)** — new `stop_check_timeframe` grid key, default `5m`. Even at `5m`, exits change in four ways:
+    - The breach test runs **before** a signal candle completing at the same time ratchets the stop. The original ratcheted first.
+    - The first bar of a date tests its open **and** its close. The original tested only the open.
+    - A bar after an intraday gap tests its close only. The original tested only its open.
+    - A breach on a date's last check candle is discarded and counted in `breaches_discarded`. The original exited at 15:30.
 
-**Checking v1 against the original:** with sizing off, the filter off, `strict_reset` and the same parameters, options and futures trade logs must match the original trade for trade — same entries, exits, prices, P&L and costs. Run the original with one combo per config (change 8). Spot is excluded because its sizing changed.
+    An exit at a session open is labelled `open_gap` instead of `trailing_stop`.
+12. **Entry signal ties (§3)** — a close exactly on the trigger line counts as "not above" / "not below" (the bot's `sma_cross`). The original carried the previous candle's side through a tie.
+13. **Re-entry at the exit boundary (§3)** — a cross whose signal candle ends exactly when a check candle's breach exits can enter at that moment. The original required the entry candle to start strictly after the exit. Affects `immediate`; `strict_reset` arming is unchanged.
+
+**Checking v1 against the original:** up to commit `df42513` (changes 1–10), with sizing off, the filter off, `strict_reset` and the same parameters, options and futures trade logs matched the original trade for trade: same entries, exits, prices, P&L and costs. The original was run with one combo per config (change 8), and spot was excluded because its sizing changed. Changes 11–13 alter exits and entries by design, so `tests/test_oracle.py` is now skipped. Each difference between `df42513` and the current engine on the real data was traced to one of changes 11–13 (see `docs/TESTING.md`).

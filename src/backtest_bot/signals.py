@@ -18,21 +18,6 @@ from backtest_bot.indicators import Indicators
 LONG, SHORT = "LONG", "SHORT"
 
 
-def sides(close: np.ndarray, line: np.ndarray) -> np.ndarray:
-    """+1 above, −1 below; an exact tie or a NaN line keeps the previous side (0 at start)."""
-    out = np.zeros(len(close), dtype=int)
-    prev = 0
-    for i in range(len(close)):
-        line_i = line[i]
-        if line_i == line_i:  # not NaN
-            if close[i] > line_i:
-                prev = 1
-            elif close[i] < line_i:
-                prev = -1
-        out[i] = prev
-    return out
-
-
 @dataclass(frozen=True)
 class Cross:
     direction: str
@@ -41,23 +26,21 @@ class Cross:
 
 def detect_crosses(close: np.ndarray, long_line: np.ndarray,
                    short_line: np.ndarray) -> list[Cross]:
-    """LONG: close crosses above long_line. SHORT: close crosses below short_line.
+    """The live bot's `sma_cross` rule (spec §3):
 
-    A cross needs non-NaN line values on both candles and the previous candle
-    on the opposite side. A cross on the final candle is dropped (no entry candle).
+      LONG on t:  close[t-1] <= long_line[t-1]  and close[t] > long_line[t]
+      SHORT on t: close[t-1] >= short_line[t-1] and close[t] < short_line[t]
+
+    A close exactly on the line counts as "not above" / "not below". Both line
+    values must be non-NaN (NaN comparisons are False, so this holds by itself).
+    A cross on the final candle is dropped (no entry candle).
     """
     n = len(close)
-    long_side = sides(close, long_line)
-    short_side = (long_side if short_line is long_line
-                  else sides(close, short_line))
-    long_valid = ~np.isnan(long_line)
-    short_valid = ~np.isnan(short_line)
     out: list[Cross] = []
     for i in range(1, n - 1):  # n - 1: no cross on the last candle
-        if long_valid[i] and long_valid[i - 1] and long_side[i] == 1 and long_side[i - 1] == -1:
+        if close[i - 1] <= long_line[i - 1] and close[i] > long_line[i]:
             out.append(Cross(LONG, i))
-        elif (short_valid[i] and short_valid[i - 1]
-              and short_side[i] == -1 and short_side[i - 1] == 1):
+        elif close[i - 1] >= short_line[i - 1] and close[i] < short_line[i]:
             out.append(Cross(SHORT, i))
     return out
 
@@ -88,28 +71,36 @@ class SignalBook:
         self._entry_ts = [candles.ts[x.index + 1] for x in self.crosses]
         self.armed = True
         self.watermark: datetime | None = None  # candidates need entry_ts > watermark
+        # After an exit, entry_ts == watermark is allowed too when the crossover
+        # candle completes exactly at the exit (spec §3 "Re-entry").
+        self.at_exit = False
         self.arm_index: int | None = None       # first arming candle after an exit
         self.gated = {LONG: 0, SHORT: 0}
 
     def next_signal(self) -> Signal | None:
         """The first eligible cross after the watermark, or None."""
-        start = (0 if self.watermark is None
-                 else bisect.bisect_right(self._entry_ts, self.watermark))
+        if self.watermark is None:
+            start = 0
+        elif self.at_exit:
+            start = bisect.bisect_left(self._entry_ts, self.watermark)
+        else:
+            start = bisect.bisect_right(self._entry_ts, self.watermark)
         for k in range(start, len(self.crosses)):
             cross = self.crosses[k]
             i = cross.index
             if i < self.warmup or self.c.ts[i] < self.start_ts:
                 continue
+            if self._entry_ts[k] == self.watermark and not self._completes_at_entry(i):
+                continue  # completed before the exit, while the position was still open
             if not self.armed:
                 if self.arm_index is None or self.arm_index >= i:
                     continue
                 self.armed = True
             entry_ts = self._entry_ts[k]
+            self.watermark, self.at_exit = entry_ts, False
             if not self.enable[cross.direction]:
                 self.gated[cross.direction] += 1
-                self.watermark = entry_ts
                 continue
-            self.watermark = entry_ts
             return Signal(
                 direction=cross.direction,
                 crossover_index=i,
@@ -124,9 +115,17 @@ class SignalBook:
         """The signal never filled: armed again in both modes (spec §3)."""
         self.armed = True
 
+    def _completes_at_entry(self, i: int) -> bool:
+        """The crossover candle completes at its entry candle's start: the next
+        candle is on the same date (spec §4 "Signal candle completion")."""
+        return self.c.ts[i].date() == self.c.ts[i + 1].date()
+
     def on_exit(self, direction: str, exit_ts: datetime) -> None:
+        """Candidates after an exit need entry_ts >= exit_ts. Equality is allowed
+        only for a cross that completes at exit_ts: the live bot tests the stop
+        before it evaluates a signal candle ending at the same moment."""
         if self.watermark is None or exit_ts > self.watermark:
-            self.watermark = exit_ts
+            self.watermark, self.at_exit = exit_ts, True
         if self.mode == "immediate":
             self.armed = True
             return

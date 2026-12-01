@@ -25,7 +25,7 @@ docs/                 spec and guides
 - **The spec comes first.** [backtest-bot-spec.md](backtest-bot-spec.md) is the contract. Change it before changing behaviour, and list any departure from the original engine under "Changes from the original engine".
 - **Spot decides, derivatives execute.** Nothing in `signals.py` or the engine's stop logic may read an option or futures price.
 - **No look-ahead.** Entry decisions use the crossover candle; the entry candle supplies only its open. Add a perturbation test for anything that could leak future data.
-- **Keep the oracle green.** With sizing off, the filter off and `strict_reset`, options and futures trades must match the original engine. Run `RUN_ORACLE=1 pytest tests/test_oracle.py` after touching signals, the engine, fills or costs.
+- **Match the live bot.** Stop timing, the entry rule and re-entry follow trading-bot-v4 (`chandelier_since_entry`, `sma_cross`; spec §3–§4). The original-engine oracle is retired since spec changes 11–13 (see [TESTING.md](TESTING.md)). After touching signals or the engine, diff a real-DB run against the previous commit and account for every changed trade.
 - **All SQL lives in `data.py`.** Bind every value with `?`; table names come only from fixed literals.
 
 ## Adding a strategy parameter

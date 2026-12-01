@@ -22,14 +22,14 @@ TRADE_COLUMNS = (
     + ["lots", "quantity", "margin_required", "equity_at_entry", "gross_pnl",
        "brokerage", "stt", "transaction", "sebi", "stamp", "gst", "total_costs",
        "net_pnl", "worst_open_pnl", "exit_reason", "data_gap_count",
-       "total_gap_minutes"]
+       "total_gap_minutes", "breaches_discarded"]
 )
 
 SUMMARY_COLUMNS = [f.name for f in fields(Summary)]
 
 RUN_CONFIG_COLUMNS = [
     "cell", "symbol", "instrument_type", "combo_id", "timeframe", "sma_period", "atr_period",
-    "atr_multiplier", "days_to_expiry", "hedge_strikes_away",
+    "atr_multiplier", "stop_check_timeframe", "days_to_expiry", "hedge_strikes_away",
     "force_close_before_days_remain_expiry", "enable_long_sma_filter",
     "long_sma_filter_period", "enable_long_positions", "enable_short_positions",
     "starting_capital", "lot_size", "contract_multiplier", "margin_pct", "max_lots",
@@ -82,6 +82,7 @@ def trade_record(cell: Cell, r: TradeRow) -> dict:
         "worst_open_pnl": r.worst_open_pnl,
         "exit_reason": r.exit_reason, "data_gap_count": r.data_gap_count,
         "total_gap_minutes": r.total_gap_minutes,
+        "breaches_discarded": r.breaches_discarded,
     })
     return rec
 

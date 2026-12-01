@@ -1,10 +1,16 @@
 """The per-cell backtest loop (spec §3–§8, §7c).
 
-One chronological pass over the 5m bars. Per bar, in order:
-  1. apply completed signal candles (trailing-stop ratchet) — before any check
-  2. open the pending signal once its entry candle has started
-  3. while a position is open, run exactly one check: force-close, first bar
-     of a date (open only), gap (open only), or the close
+One chronological pass over the 5m bars. Per bar, in order (spec §4
+"Bar-by-bar mechanics", matching the live bot's event order):
+  1. open the pending signal once its entry candle has started
+  2. while a position is open:
+     a. force-close on the last bar of the force-close day
+     b. first bar of a date: the session open against the stop (`open_gap`)
+     c. if the bar completes a stop-check candle: that candle's close against
+        the stop as it was before any signal candle completing at the same time;
+        a breach on the date's last check candle is discarded (counted)
+  3. ratchet the stop with every signal candle that has completed — after the
+     check, so a tighter stop applies from the next check candle
   4. on exit, settle the trade (exit fill, P&L, costs, account) and pick the
      next signal straight away; otherwise mark the open position to market at
      the bar's close (reporting only — marks never feed a decision)
@@ -16,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 
 from backtest_bot.account import Account, size_lots
-from backtest_bot.config import Cell, RunConfig
+from backtest_bot.config import Cell, RunConfig, timeframe_minutes
 from backtest_bot.costs import trade_costs
 from backtest_bot.data import Candles
 from backtest_bot.indicators import compute_indicators
@@ -24,8 +30,12 @@ from backtest_bot.instruments import EntryFill, ExitFill, Marker, Vehicle
 from backtest_bot.signals import LONG, Signal, SignalBook
 
 BAR = timedelta(minutes=5)
+MARKET_START = 9 * 60 + 15     # NSE regular session in minutes after midnight:
+MARKET_END = 15 * 60 + 30      # 09:15–15:30. Candle grids start at MARKET_START.
+DAY_MINUTES = 24 * 60
 
 TRAILING_STOP = "trailing_stop"
+OPEN_GAP = "open_gap"
 FORCE_CLOSE = "force_close"
 NO_DATA_ENTRY = "no_data_entry"
 NO_DATA_EXIT = "no_data_exit"
@@ -52,6 +62,7 @@ class TradeRow:
     net_pnl: float | None = None
     data_gap_count: int | None = None
     total_gap_minutes: int | None = None
+    breaches_discarded: int | None = None  # closes beyond the stop on a date's last check candle
     worst_open_pnl: float | None = None   # lowest unrealised gross P&L at a bar close
 
     @property
@@ -90,6 +101,7 @@ class _Position:
     ll: float | None = None
     gap_count: int = 0
     gap_minutes: int = 0
+    discarded: int = 0
 
 
 def completion_times(candles: Candles, bars: Candles) -> list[datetime | None]:
@@ -105,6 +117,48 @@ def completion_times(candles: Candles, bars: Candles) -> list[datetime | None]:
             out.append(candles.ts[i + 1])
         else:
             out.append(last_close.get(ts.date()))
+    return out
+
+
+@dataclass(frozen=True)
+class CheckCompletion:
+    end: datetime     # the check candle's end: the exit timestamp of a breach
+    last: bool        # the date's last check candle: a breach is discarded
+
+
+def check_candle_bounds(ts: datetime, interval: int) -> tuple[int, int]:
+    """(start, end) in minutes after midnight of the check candle holding a bar at
+    `ts`. Boundaries: MARKET_START + k × interval, MARKET_END and midnight, so a
+    candle never spans midnight or market close (spec §4)."""
+    minute = ts.hour * 60 + ts.minute
+    if minute < MARKET_START:
+        return 0, MARKET_START
+    start = MARKET_START + (minute - MARKET_START) // interval * interval
+    end = start + interval
+    if minute < MARKET_END:
+        end = min(end, MARKET_END)
+    else:
+        # past the close (special sessions): the grid continues, but a candle
+        # straddling the close starts at MARKET_END
+        start = max(start, MARKET_END)
+    return start, min(end, DAY_MINUTES)
+
+
+def check_completions(bars: Candles, interval: int) -> list[CheckCompletion | None]:
+    """Per bar: the stop-check candle it completes, or None. A check candle
+    completes on its last bar: the next bar is in a later check candle, on another
+    date, or there is none. A candle with no bars does not exist."""
+    out: list[CheckCompletion | None] = []
+    n = len(bars.ts)
+    for k, ts in enumerate(bars.ts):
+        _, end = check_candle_bounds(ts, interval)
+        nxt = bars.ts[k + 1] if k + 1 < n else None
+        last_of_date = nxt is None or nxt.date() != ts.date()
+        if not last_of_date and check_candle_bounds(nxt, interval)[1] == end:
+            out.append(None)  # the next bar is in the same check candle
+            continue
+        end_ts = datetime.combine(ts.date(), time.min) + timedelta(minutes=end)
+        out.append(CheckCompletion(end_ts, last_of_date or end == MARKET_END))
     return out
 
 
@@ -136,6 +190,7 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
 
     completions = sorted((t, i) for i, t in enumerate(completion_times(candles, bars))
                          if t is not None)
+    checks = check_completions(bars, timeframe_minutes(p.stop_check_timeframe))
     trading_days = {ts.date() for ts in bars.ts}
     n_bars = len(bars.ts)
     rows: list[TradeRow] = []
@@ -181,7 +236,8 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
                        final_trailing_stop=pos.stop, fill=fill, lots=pos.lots,
                        quantity=pos.quantity, margin_required=pos.margin_required,
                        equity_at_entry=pos.equity_at_entry,
-                       data_gap_count=pos.gap_count, total_gap_minutes=pos.gap_minutes)
+                       data_gap_count=pos.gap_count, total_gap_minutes=pos.gap_minutes,
+                       breaches_discarded=pos.discarded)
         out = vehicle.resolve_exit(fill, sig.direction, exit_ts, exit_underlying)
         if not isinstance(out, ExitFill):
             row.exit_reason = NO_DATA_EXIT
@@ -201,17 +257,9 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
             mtm_curve.append((exit_ts, realised))
         rows.append(row)
 
-    for k in range(n_bars):
-        ts = bars.ts[k]
-        bar_open, bar_close = float(bars.open[k]), float(bars.close[k])
-        prev_ts = bars.ts[k - 1] if k > 0 else None
-        next_ts = bars.ts[k + 1] if k + 1 < n_bars else None
-        close_time = ts + BAR
-
-        # 1. completed signal candles ratchet the stop before any check
-        while ci < len(completions) and completions[ci][0] <= close_time:
-            i = completions[ci][1]
-            ci += 1
+    def ratchet(due: list[int]) -> None:
+        """Apply completed signal candles to the open position's stop (spec §4)."""
+        for i in due:
             if pos is None or candles.ts[i] < pos.signal.entry_ts:
                 continue
             atr_i = float(ind.atr[i])
@@ -224,7 +272,29 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
                 pos.ll = candles.low[i] if pos.ll is None else min(pos.ll, candles.low[i])
                 pos.stop = min(pos.stop, float(pos.ll) + atr_i * mult)
 
-        # 2. open the pending signal at its entry candle
+    for k in range(n_bars):
+        ts = bars.ts[k]
+        bar_open, bar_close = float(bars.open[k]), float(bars.close[k])
+        prev_ts = bars.ts[k - 1] if k > 0 else None
+        next_ts = bars.ts[k + 1] if k + 1 < n_bars else None
+        close_time = ts + BAR
+        chk = checks[k]
+
+        # Signal candles completed by this bar's close, in time order with the checks
+        # (the bot's order on equal times: session open, check, ratchet). Those that
+        # completed before the bar started (after a data hole) ratchet before every
+        # check; those completing before the check candle's end, before its breach
+        # test; the rest after it.
+        check_time = chk.end if chk is not None else close_time
+        early: list[int] = []
+        before: list[int] = []
+        after: list[int] = []
+        while ci < len(completions) and completions[ci][0] <= close_time:
+            t, i = completions[ci]
+            ci += 1
+            (early if t < ts else before if t < check_time else after).append(i)
+
+        # 1. open the pending signal at its entry candle
         while pos is None and pending is not None and ts >= pending.entry_ts:
             pos = try_open(pending)
             if pos is None:
@@ -236,36 +306,45 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
         if pos is None:
             continue
 
-        # 3. one check per bar
+        # 2. checks, in the live bot's order
+        ratchet(early)
         direction = pos.signal.direction
         exit_ts = exit_px = reason = None
         if (pos.force_close_day is not None
                 and (next_ts is None or next_ts.date() != ts.date())
                 and ts.date() >= pos.force_close_day):
             exit_ts, exit_px, reason = close_time, bar_close, FORCE_CLOSE
-        elif prev_ts is None or prev_ts.date() != ts.date():
-            if breached(direction, bar_open, pos.stop):
-                exit_ts, exit_px, reason = ts, bar_open, TRAILING_STOP
-        elif (ts - prev_ts).total_seconds() / 60.0 > cfg.max_data_gap_minutes:
-            pos.gap_count += 1
-            pos.gap_minutes += int((ts - prev_ts).total_seconds() / 60.0 - 5)
-            if breached(direction, bar_open, pos.stop):
-                exit_ts, exit_px, reason = ts, bar_open, TRAILING_STOP
-        elif breached(direction, bar_close, pos.stop):
-            exit_ts, exit_px, reason = close_time, bar_close, TRAILING_STOP
+        else:
+            if prev_ts is None or prev_ts.date() != ts.date():
+                if breached(direction, bar_open, pos.stop):     # session open
+                    exit_ts, exit_px, reason = ts, bar_open, OPEN_GAP
+            elif (ts - prev_ts).total_seconds() / 60.0 > cfg.max_data_gap_minutes:
+                pos.gap_count += 1                               # reported only
+                pos.gap_minutes += int((ts - prev_ts).total_seconds() / 60.0 - 5)
+            if exit_ts is None:
+                ratchet(before)
+                if chk is not None and breached(direction, bar_close, pos.stop):
+                    if chk.last:
+                        pos.discarded += 1  # market closed: the next open decides
+                    else:
+                        exit_ts, exit_px, reason = chk.end, bar_close, TRAILING_STOP
 
-        # 4. settle and look for the next signal straight away
+        # 3. on exit: settle and look for the next signal straight away
         if exit_ts is not None:
             settle(pos, exit_ts, exit_px, reason)
             book.on_exit(direction, exit_ts)
             pos = None
             pending = book.next_signal()
-        else:
-            # 5. still open: mark to market at the bar's close
-            u = pos.marker(close_time, bar_close)
-            pos.marks.append((close_time, realised + u))
-            if pos.worst is None or u < pos.worst:
-                pos.worst = u
+            continue
+
+        # 4. still open: ratchet after the breach test
+        ratchet(after)
+
+        # 5. mark to market at the bar's close
+        u = pos.marker(close_time, bar_close)
+        pos.marks.append((close_time, realised + u))
+        if pos.worst is None or u < pos.worst:
+            pos.worst = u
 
     return CellResult(cell, rows, 1 if pos is not None else 0,
                       book.gated["LONG"], book.gated["SHORT"], mtm_curve)
