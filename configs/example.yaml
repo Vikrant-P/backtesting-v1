@@ -9,7 +9,7 @@
 database_path: /Volumes/micron1TB/options_data/duckDB/market_data.duckdb   # opened read-only
 
 start_date: 2019-04-01        # backtest window; plain dates, start before end
-end_date: 2026-02-17          # the end date's candles are included
+end_date: 2026-11-30          # the end date's candles are included
 
 data_lookahead: 1             # minutes to look forward for an option/futures price before
                               # skipping the trade; >= 1 needed on this data (derivative
@@ -37,12 +37,12 @@ workers: 4                    # (optional) [1] parallel sweep threads
 # ---------------------------------------------------------------------------
 
 instrument_list:
-  - symbol: NIFTY
-    instrument_type: options          # bull put spread on LONG, bear call spread on SHORT
-    starting_capital: 70000          # capital base for equity, sizing and returns
-    lot_size: 1                       # lots per trade when dynamic sizing is off
-    contract_multiplier: 65           # units per lot (use the lot size for the tested period)
-    max_lots: 20                      # (optional) [no cap] lot cap when dynamic sizing is on
+#  - symbol: NIFTY
+#    instrument_type: options          # bull put spread on LONG, bear call spread on SHORT
+#    starting_capital: 70000          # capital base for equity, sizing and returns
+#    lot_size: 1                       # lots per trade when dynamic sizing is off
+#    contract_multiplier: 65           # units per lot (use the lot size for the tested period)
+#    max_lots: 20                      # (optional) [no cap] lot cap when dynamic sizing is on
 
 #  - symbol: NIFTY
 #    instrument_type: futures
@@ -88,7 +88,7 @@ parameters:
                                             # calendar days after entry
   force_close_before_days_remain_expiry: 1  # options, futures: force-close this many calendar
                                             # days before expiry
-  hedge_strikes_away: [2]                     # options: hedge leg this many listed strikes from ATM
+  hedge_strikes_away: [6,7,8]                     # options: hedge leg this many listed strikes from ATM
   hedge_mode: [strikes, pct, stop]          # futures_hedged: how the option strike is picked
                                             #   strikes: hedge_otm_strikes listed strikes out from ATM
                                             #   pct:     hedge_otm_pct % out from the entry price
@@ -96,10 +96,10 @@ parameters:
   hedge_otm_strikes: [2, 4]                 # futures_hedged, mode strikes only
   hedge_otm_pct: [1, 2]                     # futures_hedged, mode pct only
                                             #   these three give 2 + 2 + 1 = 5 hedge variants
-  enable_long_sma_filter: [false]     # (optional) [false] require close beyond both SMAs
+  enable_long_sma_filter: [true]     # (optional) [false] require close beyond both SMAs
   long_sma_filter_period: 50                # (optional) [50] used only where the filter is on
   enable_long_positions: true               # (optional) [true] allow LONG entries
-  enable_short_positions: [true]              # (optional) [true] allow SHORT entries
+  enable_short_positions: [false]              # (optional) [true] allow SHORT entries
                                             #   e.g. [true, false] compares long+short with
                                             #   long-only; a combination with both false is skipped
 
