@@ -343,18 +343,23 @@ def test_spot_open_at_end_has_no_row(market):
 
 # --- options ------------------------------------------------------------------------
 
-def options_world(m: Market, ladder: dict) -> str:
+def options_world(m: Market, ladder: dict, opt: str = "PUT",
+                  exit_ladder: dict | None = None) -> str:
+    """The base LONG (entry Jan 7 09:15, spot 103; exit Jan 8 10:05) on `opt` options."""
     base_candles(m)
     for day in WEEKDAYS[2:]:
         m.bars(day, drop_at(D(1, 8, 10, 0), 100.5) if day == date(2020, 1, 8) else 104.0)
     m.expiry("options", date(2019, 12, 26)).expiry("options", date(2020, 1, 16))
     m.expiry("options", EXPIRY)
-    m.option(D(1, 6, 9, 16), EXPIRY, "PUT", 50.0, 1.0)
-    m.option(D(1, 17, 15, 30), EXPIRY, "PUT", 50.0, 1.0)
-    m.ladder(D(1, 7, 9, 16), date(2020, 1, 16), "PUT", ladder)
-    m.ladder(D(1, 8, 10, 5), date(2020, 1, 16), "PUT",
-             {95.0: 2.0, 100.0: 4.0, 105.0: 8.0, 110.0: 11.0})
+    m.option(D(1, 6, 9, 16), EXPIRY, opt, 50.0, 1.0)
+    m.option(D(1, 17, 15, 30), EXPIRY, opt, 50.0, 1.0)
+    m.ladder(D(1, 7, 9, 16), date(2020, 1, 16), opt, ladder)
+    m.ladder(D(1, 8, 10, 5), date(2020, 1, 16), opt,
+             exit_ladder or {95.0: 2.0, 100.0: 4.0, 105.0: 8.0, 110.0: 11.0})
     return m.close()
+
+
+DEBIT = {"spread_type": "debit"}
 
 
 def test_options_bull_put_spread(market):
@@ -382,6 +387,83 @@ def test_options_not_enough_hedge_strikes(market):
     db = options_world(market, {105.0: 6.0, 110.0: 9.0})
     r = one(run_engine(make_cfg(db, OPT))).rows[0]
     assert r.exit_reason == "no_data_entry"
+
+
+# --- options: debit spreads (spread_type: debit) -------------------------------------
+
+def test_debit_long_is_a_bull_call_spread(market):
+    db = options_world(market, {95.0: 10.0, 100.0: 7.0, 105.0: 4.0, 110.0: 2.0}, "CALL",
+                       exit_ladder={95.0: 8.0, 100.0: 5.0, 105.0: 3.0, 110.0: 1.5})
+    res = one(run_engine(make_cfg(db, OPT, DEBIT)))
+    assert res.cell.combo_id.endswith("_hedge1_debit_fcbd1")
+    r = res.rows[0]
+    atm, otm = r.fill.legs
+    # spot 103: ATM 105 bought; one listed strike higher, 110, sold
+    assert (atm.option_type, atm.strike, atm.side, atm.entry_price) == ("CALL", 105.0, "buy", 4.0)
+    assert (otm.option_type, otm.strike, otm.side, otm.entry_price) == ("CALL", 110.0, "sell", 2.0)
+    assert r.exit_prices == [3.0, 1.5]
+    assert r.gross_pnl == ((3.0 - 4.0) + (2.0 - 1.5)) * 50        # -25
+    assert r.margin_required == (4.0 - 2.0) * 50                  # net debit paid
+    assert r.costs == trade_costs("options", [(4.0, 50, "buy"), (2.0, 50, "sell"),
+                                              (1.5, 50, "buy"), (3.0, 50, "sell")])
+
+
+def test_debit_non_positive_net_debit_is_no_data_entry(market):
+    db = options_world(market, {100.0: 3.0, 105.0: 2.0, 110.0: 2.0}, "CALL")
+    r = one(run_engine(make_cfg(db, OPT, DEBIT))).rows[0]
+    assert r.exit_reason == "no_data_entry"
+
+
+def test_debit_dynamic_sizing_uses_the_net_debit(market):
+    db = options_world(market, {95.0: 10.0, 100.0: 7.0, 105.0: 4.0, 110.0: 2.0}, "CALL",
+                       exit_ladder={95.0: 8.0, 100.0: 5.0, 105.0: 3.0, 110.0: 1.5})
+    inst = {**OPT, "starting_capital": 1000.0}
+    r = one(run_engine(make_cfg(db, inst, DEBIT, dynamic_position_sizing=True,
+                                margin_utilization=0.5))).rows[0]
+    assert r.lots == 5                       # floor(1000 × 0.5 / (2 × 50))
+
+
+def short_options_world(m: Market, ladder: dict, exit_ladder: dict, opt: str) -> str:
+    """A SHORT: Jan 8 09:15 crosses down (close 100 < SMA 103) and enters on the
+    13:15 candle (open 100, stop 110). 5m bars stay at 104, so it is force-closed
+    on Jan 15 at 15:30 (Jan 16 expiry, fcbd 1)."""
+    base_candles(m, {D(1, 8, 9, 15): (106, 106, 96, 100),
+                     D(1, 8, 13, 15): (100, 105, 95, 100)})
+    for day in WEEKDAYS[2:]:
+        m.bars(day, 104.0)
+    jan16 = date(2020, 1, 16)
+    m.expiry("options", date(2019, 12, 26)).expiry("options", jan16)
+    m.expiry("options", EXPIRY)
+    m.option(D(1, 6, 9, 16), EXPIRY, opt, 50.0, 1.0)
+    m.option(D(1, 17, 15, 30), EXPIRY, opt, 50.0, 1.0)
+    m.ladder(D(1, 8, 13, 16), jan16, opt, ladder)
+    m.ladder(D(1, 15, 15, 30), jan16, opt, exit_ladder)
+    return m.close()
+
+
+def test_debit_short_is_a_bear_put_spread(market):
+    db = short_options_world(market, {90.0: 1.0, 95.0: 2.0, 100.0: 4.0, 105.0: 7.0},
+                             {90.0: 0.2, 95.0: 0.5, 100.0: 1.0, 105.0: 2.0}, "PUT")
+    r = one(run_engine(make_cfg(db, OPT, {**DEBIT, "enable_long_positions": False}))).rows[0]
+    assert (r.direction, r.entry_ts, r.exit_reason) == ("SHORT", D(1, 8, 13, 15), "force_close")
+    atm, otm = r.fill.legs
+    # spot 100: ATM 100 bought; one listed strike lower, 95, sold
+    assert (atm.option_type, atm.strike, atm.side, atm.entry_price) == ("PUT", 100.0, "buy", 4.0)
+    assert (otm.option_type, otm.strike, otm.side, otm.entry_price) == ("PUT", 95.0, "sell", 2.0)
+    assert r.exit_prices == [1.0, 0.5]
+    assert r.gross_pnl == ((1.0 - 4.0) + (2.0 - 0.5)) * 50        # -75
+    assert r.margin_required == 2.0 * 50
+
+
+def test_credit_short_is_a_bear_call_spread(market):
+    db = short_options_world(market, {95.0: 7.0, 100.0: 4.0, 105.0: 2.0, 110.0: 1.0},
+                             {95.0: 9.0, 100.0: 5.0, 105.0: 2.5, 110.0: 1.0}, "CALL")
+    r = one(run_engine(make_cfg(db, OPT, {"enable_long_positions": False}))).rows[0]
+    atm, otm = r.fill.legs
+    assert (atm.option_type, atm.strike, atm.side) == ("CALL", 100.0, "sell")
+    assert (otm.option_type, otm.strike, otm.side) == ("CALL", 105.0, "buy")
+    assert r.gross_pnl == ((4.0 - 2.0) - (5.0 - 2.5)) * 50        # -25
+    assert r.margin_required == 5.0 * 50
 
 
 # --- re-entry timing (CHANGE 7) -------------------------------------------------------

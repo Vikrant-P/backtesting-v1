@@ -219,6 +219,7 @@ class Parameters(BaseModel):
     days_to_expiry: _grid(NonNegInt) | None = None
     force_close_before_days_remain_expiry: _grid(NonNegInt) | None = None
     hedge_strikes_away: _grid(PosInt) | None = None
+    spread_type: _grid(Literal["credit", "debit"]) = "credit"
     enable_long_sma_filter: _grid(bool) = False
     long_sma_filter_period: _grid(PosInt) = 50
     enable_long_positions: _grid(bool) = True
@@ -316,14 +317,14 @@ class RunConfig(BaseModel):
 # Fixed key order: the expansion order and the combo_id order.
 _GRID_KEYS = ("timeframe", "sma_period", "atr_period", "atr_multiplier",
               "stop_check_timeframe", "days_to_expiry", "hedge_strikes_away",
-              "force_close_before_days_remain_expiry",
+              "spread_type", "force_close_before_days_remain_expiry",
               "enable_long_sma_filter", "long_sma_filter_period",
               "enable_long_positions", "enable_short_positions")
 
 _APPLIES = {
     "options": set(_GRID_KEYS),
-    "futures": set(_GRID_KEYS) - {"hedge_strikes_away"},
-    "spot": set(_GRID_KEYS) - {"days_to_expiry", "hedge_strikes_away",
+    "futures": set(_GRID_KEYS) - {"hedge_strikes_away", "spread_type"},
+    "spot": set(_GRID_KEYS) - {"days_to_expiry", "hedge_strikes_away", "spread_type",
                                "force_close_before_days_remain_expiry"},
 }
 
@@ -352,7 +353,8 @@ class Params:
     long_sma_filter_period: int | None = None
     enable_long_positions: bool = True
     enable_short_positions: bool = True
-    stop_check_timeframe: str = DEFAULT_STOP_CHECK   # last: keeps positional use stable
+    stop_check_timeframe: str = DEFAULT_STOP_CHECK   # appended: keeps positional use stable
+    spread_type: str | None = None                   # options: "credit" or "debit"
 
     @property
     def warmup_candles(self) -> int:
@@ -371,6 +373,8 @@ class Params:
             parts.append(f"dte{self.days_to_expiry}")
         if self.hedge_strikes_away is not None:
             parts.append(f"hedge{self.hedge_strikes_away}")
+        if self.spread_type == "debit":
+            parts.append("debit")
         if self.force_close_before_days_remain_expiry is not None:
             parts.append(f"fcbd{self.force_close_before_days_remain_expiry}")
         if self.enable_long_sma_filter:

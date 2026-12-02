@@ -118,9 +118,21 @@ class Vehicle:
 
 
 class OptionsVehicle(Vehicle):
-    """Bull put spread on LONG, bear call spread on SHORT (spec §6)."""
+    """A two-leg vertical spread (spec §6). legs[0] is the ATM leg, legs[1] the
+    leg `hedge_strikes_away` listed strikes OTM of it (lower for PUT, higher
+    for CALL).
+
+    credit (default): bull put spread on LONG, bear call spread on SHORT;
+                      ATM sold, OTM bought.
+    debit:            bull call spread on LONG, bear put spread on SHORT;
+                      ATM bought, OTM sold.
+    """
 
     instrument_type = "options"
+
+    @property
+    def debit(self) -> bool:
+        return self.params.spread_type == "debit"
 
     def resolve_entry(self, sig: Signal) -> EntryFill | None:
         sym, p = self.inst.symbol, self.params
@@ -128,7 +140,7 @@ class OptionsVehicle(Vehicle):
                                      p.days_to_expiry)
         if expiry is None:
             return None
-        opt = "PUT" if sig.direction == LONG else "CALL"
+        opt = "PUT" if (sig.direction == LONG) != self.debit else "CALL"
         anchor = data.option_anchor(self.con, sym, expiry, opt, sig.entry_ts,
                                     self.lookahead)
         if anchor is None:
@@ -137,39 +149,51 @@ class OptionsVehicle(Vehicle):
         if not strikes:
             return None
         spot = sig.entry_ref_price
-        short_strike = min(strikes, key=lambda s: (abs(s - spot), s))  # tie → lower
-        i = strikes.index(short_strike)
-        j = i - p.hedge_strikes_away if sig.direction == LONG else i + p.hedge_strikes_away
+        atm_strike = min(strikes, key=lambda s: (abs(s - spot), s))  # tie → lower
+        i = strikes.index(atm_strike)
+        j = i - p.hedge_strikes_away if opt == "PUT" else i + p.hedge_strikes_away
         if j < 0 or j >= len(strikes):
             return None
-        hedge_strike = strikes[j]
-        # Fill order: hedge (long) leg first, then short leg — both at the anchor.
-        hedge = data.option_price(self.con, sym, expiry, opt, hedge_strike, anchor, 0)
-        if hedge is None:
+        otm_strike = strikes[j]
+        # Both legs fill at the same anchor minute, so read order has no effect
+        # (the spec's "bought leg first" is a live-order rule).
+        otm = data.option_price(self.con, sym, expiry, opt, otm_strike, anchor, 0)
+        if otm is None:
             return None
-        short = data.option_price(self.con, sym, expiry, opt, short_strike, anchor, 0)
-        if short is None:
+        atm = data.option_price(self.con, sym, expiry, opt, atm_strike, anchor, 0)
+        if atm is None:
             return None
         mult = self.inst.contract_multiplier
+        if self.debit:
+            net_debit = atm.price - otm.price
+            if not net_debit > 0:
+                return None  # stale/crossed quotes: no real debit to pay
+            margin_per_lot = net_debit * mult
+        else:
+            margin_per_lot = abs(atm_strike - otm_strike) * mult
+        atm_side = BUY if self.debit else SELL
         return EntryFill(
-            legs=[Leg(SELL, short.price, opt, short_strike, expiry),
-                  Leg(BUY, hedge.price, opt, hedge_strike, expiry)],
+            legs=[Leg(atm_side, atm.price, opt, atm_strike, expiry),
+                  Leg(_flip(atm_side), otm.price, opt, otm_strike, expiry)],
             expiry=expiry,
-            margin_per_lot=abs(short_strike - hedge_strike) * mult,
+            margin_per_lot=margin_per_lot,
             units_per_lot=mult,
         )
 
     def resolve_exit(self, fill, direction, exit_ts, exit_underlying):
-        short_leg, hedge_leg = fill.legs
-        args = (self.con, self.inst.symbol, fill.expiry, short_leg.option_type)
-        # Exit order: short leg first, then hedge; each with the full window.
-        short = data.option_price(*args, short_leg.strike, exit_ts, self.lookahead)
-        if short is None:
-            return ExitMiss([None, None])
-        hedge = data.option_price(*args, hedge_leg.strike, exit_ts, self.lookahead)
-        if hedge is None:
-            return ExitMiss([short.price, None])
-        return ExitFill([short.price, hedge.price], max(short.ts, hedge.ts))
+        args = (self.con, self.inst.symbol, fill.expiry, fill.legs[0].option_type)
+        # Exit order: the sold leg is bought back first, then the bought leg is
+        # sold; each with the full window. Prices come back in legs order.
+        order = sorted(range(len(fill.legs)), key=lambda k: fill.legs[k].side != SELL)
+        prices: list[float | None] = [None] * len(fill.legs)
+        latest = None
+        for k in order:
+            px = data.option_price(*args, fill.legs[k].strike, exit_ts, self.lookahead)
+            if px is None:
+                return ExitMiss(prices)
+            prices[k] = px.price
+            latest = px.ts if latest is None else max(latest, px.ts)
+        return ExitFill(prices, latest)
 
     def marker(self, fill, direction, quantity, entry_ts, until):
         legs = [AsOf(*data.option_series(self.con, self.inst.symbol, fill.expiry,
@@ -180,16 +204,23 @@ class OptionsVehicle(Vehicle):
                                             [leg.at(t) for leg in legs], quantity)
 
     def gross_pnl(self, direction, fill, prices, quantity):
-        se, he = fill.legs[0].entry_price, fill.legs[1].entry_price
-        sx, hx = prices
-        return ((se - he) - (sx - hx)) * quantity
+        # By each leg's own side (the direction is already in the legs):
+        # (net credit at entry − net debit at exit) × quantity, where a sold leg
+        # counts +price and a bought leg −price. For a credit spread this is
+        # ((short − hedge)_entry − (short − hedge)_exit) × quantity, op for op.
+        def net(px: list[float]) -> float:
+            total = 0.0
+            for leg, x in zip(fill.legs, px):
+                total = total + x if leg.side == SELL else total - x
+            return total
+        return (net([leg.entry_price for leg in fill.legs]) - net(prices)) * quantity
 
     def cost_orders(self, fill, prices, quantity):
-        # By leg role, whatever the direction: sell short, buy hedge; buy back, sell hedge.
-        return [(fill.legs[0].entry_price, quantity, SELL),
-                (fill.legs[1].entry_price, quantity, BUY),
-                (prices[0], quantity, BUY),
-                (prices[1], quantity, SELL)]
+        # Entry: bought leg first; exit: sold leg (bought back) first.
+        entry = sorted(fill.legs, key=lambda leg: leg.side != BUY)
+        exits = sorted(zip(fill.legs, prices), key=lambda lp: lp[0].side != SELL)
+        return ([(leg.entry_price, quantity, leg.side) for leg in entry]
+                + [(px, quantity, _flip(leg.side)) for leg, px in exits])
 
 
 class FuturesVehicle(Vehicle):

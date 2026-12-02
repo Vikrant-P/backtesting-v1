@@ -1,6 +1,6 @@
 # backtest-bot (v1)
 
-A backtester for an SMA-crossover strategy with an ATR trailing stop on NSE instruments. It replays historical data from DuckDB and simulates trades on **options spreads**, **futures** or the **underlying (spot)**, then writes CSV trade logs, equity curves and summary metrics.
+A backtester for an SMA-crossover strategy with an ATR trailing stop on NSE instruments. It replays historical data from DuckDB and simulates trades on **options spreads** (credit or debit), **futures** or the **underlying (spot)**, then writes CSV trade logs, equity curves and summary metrics.
 
 Every decision (SMA, ATR, trailing stop, entry, exit) comes from the underlying's spot candles. Option and futures prices are read only to record fills and P&L.
 

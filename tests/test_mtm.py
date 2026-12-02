@@ -123,6 +123,31 @@ def test_options_marks_value_both_legs(market):
     assert r.worst_open_pnl == -100.0
 
 
+def test_debit_marks_value_both_legs_by_side(market):
+    """Bull call spread: ATM 105 CALL bought at 4, 110 CALL sold at 2."""
+    m = market
+    base_candles(m)
+    for day in WEEKDAYS[2:]:
+        m.bars(day, DROP.get(day, 104.0))
+    m.expiry("options", date(2019, 12, 26)).expiry("options", date(2020, 1, 16))
+    m.expiry("options", EXPIRY)
+    jan16 = date(2020, 1, 16)
+    m.ladder(D(1, 7, 9, 16), jan16, "CALL", {100.0: 7.0, 105.0: 4.0, 110.0: 2.0})
+    m.option(D(1, 7, 12, 0), jan16, "CALL", 105.0, 6.0)     # bought leg up: +2
+    m.option(D(1, 7, 13, 0), jan16, "CALL", 110.0, 3.5)     # sold leg up: -1.5
+    m.ladder(D(1, 8, 10, 5), jan16, "CALL", {100.0: 5.0, 105.0: 3.0, 110.0: 1.5})
+    db = m.close()
+
+    res = one(run_engine(make_cfg(db, OPT, {"spread_type": "debit"})))
+    r = res.rows[0]
+    assert [(leg.strike, leg.side) for leg in r.fill.legs] == [(105.0, "buy"), (110.0, "sell")]
+    pts = dict(marks(res))
+    assert pts[D(1, 7, 11, 55)] == START
+    assert pts[D(1, 7, 12, 0)] == START + (6 - 4) * 50                   # +100
+    assert pts[D(1, 7, 13, 0)] == START + ((6 - 4) + (2 - 3.5)) * 50     # +25
+    assert r.worst_open_pnl == 0.0
+
+
 # --- spot -----------------------------------------------------------------------
 
 def test_spot_marks_use_the_bar_close(market):

@@ -308,3 +308,35 @@ def test_daily_signal_accepts_any_check_within_a_session(check):
     cfg = parse_config(make_cfg(parameters={"timeframe": "1d",
                                             "stop_check_timeframe": check}))
     assert expand_grid(cfg)[0].params.stop_check_timeframe == check
+
+
+# --- spread_type (options only) ---------------------------------------------------
+
+def test_spread_type_defaults_to_credit_and_keeps_the_combo_id():
+    (cell,) = _cells([OPTIONS])
+    assert cell.params.spread_type == "credit"
+    assert cell.combo_id == "tf4h_sma2_atr1_mult1_dte7_hedge1_fcbd1"
+
+
+def test_spread_type_grid_doubles_options_only():
+    cells = _cells([OPTIONS, FUTURES, SPOT], spread_type=["credit", "debit"])
+    by_type = {}
+    for c in cells:
+        by_type.setdefault(c.instrument.instrument_type, []).append(c)
+    assert [c.combo_id for c in by_type["options"]] == [
+        "tf4h_sma2_atr1_mult1_dte7_hedge1_fcbd1",
+        "tf4h_sma2_atr1_mult1_dte7_hedge1_debit_fcbd1"]
+    assert [c.params.spread_type for c in by_type["options"]] == ["credit", "debit"]
+    assert len(by_type["futures"]) == 1 and by_type["futures"][0].params.spread_type is None
+    assert len(by_type["spot"]) == 1
+
+
+@pytest.mark.parametrize("bad", ["Debit", "iron_condor", True, ["credit", "credit"], []])
+def test_spread_type_validation(bad):
+    found = problems(make_cfg(instrument=OPTIONS, parameters={"spread_type": bad}))
+    assert any("spread_type" in p for p in found)
+
+
+def test_spread_type_is_not_an_instrument_key():
+    found = problems(make_cfg(instrument=dict(OPTIONS, spread_type="debit")))
+    assert any("spread_type" in p and "unknown key" in p for p in found)

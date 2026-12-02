@@ -54,6 +54,7 @@ Each key takes one value or a list. The engine runs every combination.
 | `days_to_expiry` | options, futures | when an options or futures instrument is configured |
 | `force_close_before_days_remain_expiry` | options, futures | as above |
 | `hedge_strikes_away` | options | when an options instrument is configured |
+| `spread_type` | options | no (`credit`): `credit` = bull put on LONG, bear call on SHORT (ATM sold); `debit` = bull call on LONG, bear put on SHORT (ATM bought). `[credit, debit]` runs both |
 | `enable_long_sma_filter` | all | no (`false`) |
 | `long_sma_filter_period` | all, filter on only | no (`50`) |
 | `enable_long_positions` | all | no (`true`) |
@@ -66,7 +67,7 @@ Each key takes one value or a list. The engine runs every combination.
 - Grid keys that no configured instrument uses are ignored.
 - `backtest-bot run CONFIG --dry-run` prints the number of cells per instrument without running anything.
 
-`combo_id` is built from the applicable keys in a fixed order, e.g. `tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1`, with `_lsma50` appended when the filter is on, and `_longonly` or `_shortonly` appended when a direction is off.
+`combo_id` is built from the applicable keys in a fixed order, e.g. `tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1`, with `_debit` after `hedge…` for a debit spread (`credit` adds nothing), `_lsma50` appended when the filter is on, and `_longonly` or `_shortonly` appended when a direction is off.
 
 ## Startup data validation
 
