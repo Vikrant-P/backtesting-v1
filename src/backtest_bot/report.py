@@ -30,7 +30,8 @@ SUMMARY_COLUMNS = [f.name for f in fields(Summary)]
 RUN_CONFIG_COLUMNS = [
     "cell", "symbol", "instrument_type", "combo_id", "timeframe", "sma_period", "atr_period",
     "atr_multiplier", "stop_check_timeframe", "days_to_expiry", "hedge_strikes_away",
-    "hedge_mode", "hedge_otm_strikes", "hedge_otm_pct", "force_close_before_days_remain_expiry", "enable_long_sma_filter",
+    "spread_type", "hedge_mode", "hedge_otm_strikes", "hedge_otm_pct",
+    "force_close_before_days_remain_expiry", "enable_long_sma_filter",
     "long_sma_filter_period", "enable_long_positions", "enable_short_positions",
     "starting_capital", "lot_size", "contract_multiplier", "margin_pct", "max_lots",
     "start_date", "end_date", "data_lookahead", "max_data_gap_minutes",

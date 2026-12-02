@@ -55,8 +55,8 @@ Each key takes one value or a list. The engine runs every combination.
 | `stop_check_timeframe` | all | no (`5m`): the candle whose close is tested against the stop, `<N>m` or `<N>h`. A multiple of 5m; `timeframe` must be a whole multiple of it |
 | `days_to_expiry` | options, futures, futures_hedged | when one of those instruments is configured |
 | `force_close_before_days_remain_expiry` | options, futures, futures_hedged | as above |
-| `hedge_strikes_away` | options | when an options instrument is configured |
-| `spread_type` | options | no (`credit`): `credit` = bull put on LONG, bear call on SHORT (ATM sold); `debit` = bull call on LONG, bear put on SHORT (ATM bought). `[credit, debit]` runs both |
+| `hedge_strikes_away` | options (credit/debit spreads) | when an options instrument is configured and `spread_type` includes `credit` or `debit` |
+| `spread_type` | options | no (`credit`): `credit` = bull put on LONG, bear call on SHORT (ATM sold); `debit` = bull call on LONG, bear put on SHORT (ATM bought). `long_option` = buy the ATM call on LONG, the ATM put on SHORT (one leg, margin = premium; `hedge_strikes_away` not used). A list runs each side by side |
 | `hedge_mode` | futures_hedged | when a futures_hedged instrument is configured: `strikes`, `pct` or `stop` |
 | `hedge_otm_strikes` | futures_hedged, mode `strikes` | when `hedge_mode` includes `strikes` |
 | `hedge_otm_pct` | futures_hedged, mode `pct` | when `hedge_mode` includes `pct` |
@@ -78,7 +78,7 @@ Each key takes one value or a list. The engine runs every combination.
 - Grid keys that no configured instrument uses are ignored.
 - `backtest-bot run CONFIG --dry-run` prints the number of cells per instrument without running anything.
 
-`combo_id` is built from the applicable keys in a fixed order, e.g. `tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1` (options) or `tf4h_sma7_atr24_mult3_dte14_fhs4_fcbd1` / `_fhp1.5_` / `_fhstop_` (futures_hedged), with `_debit` after `hedge…` for a debit spread (`credit` adds nothing), `_lsma50` appended when the filter is on, and `_longonly` or `_shortonly` appended when a direction is off.
+`combo_id` is built from the applicable keys in a fixed order, e.g. `tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1` (options) or `tf4h_sma7_atr24_mult3_dte14_fhs4_fcbd1` / `_fhp1.5_` / `_fhstop_` (futures_hedged), with `_debit` after `hedge…` for a debit spread (`credit` adds nothing) or `_longopt` in place of `hedge…` for a long option, `_lsma50` appended when the filter is on, and `_longonly` or `_shortonly` appended when a direction is off.
 
 ## Startup data validation
 

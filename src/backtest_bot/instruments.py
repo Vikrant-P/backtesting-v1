@@ -224,6 +224,62 @@ class OptionsVehicle(Vehicle):
                 + [("options", px, quantity, _flip(leg.side)) for leg, px in exits])
 
 
+class LongOptionVehicle(Vehicle):
+    """One bought ATM option (spec §6, `spread_type: long_option`): a CALL on
+    LONG, a PUT on SHORT. Expiry and ATM rule as for the spreads; nothing is
+    sold against it. The base `cost_orders` charges options rates for the buy
+    at entry and the sell at exit."""
+
+    instrument_type = "options"
+
+    def resolve_entry(self, sig: Signal) -> EntryFill | None:
+        sym, p = self.inst.symbol, self.params
+        expiry = data.nearest_expiry(self.con, "options", sym, sig.entry_ts.date(),
+                                     p.days_to_expiry)
+        if expiry is None:
+            return None
+        opt = "CALL" if sig.direction == LONG else "PUT"
+        anchor = data.option_anchor(self.con, sym, expiry, opt, sig.entry_ts,
+                                    self.lookahead)
+        if anchor is None:
+            return None
+        strikes = data.strikes_at(self.con, sym, expiry, opt, anchor)
+        if not strikes:
+            return None
+        spot = sig.entry_ref_price
+        strike = min(strikes, key=lambda s: (abs(s - spot), s))  # tie → lower, as spreads
+        px = data.option_price(self.con, sym, expiry, opt, strike, anchor, 0)
+        if px is None or not px.price > 0:
+            return None  # no premium to pay: stale or corrupt quote
+        mult = self.inst.contract_multiplier
+        return EntryFill(
+            legs=[Leg(BUY, px.price, opt, strike, expiry)],
+            expiry=expiry,
+            margin_per_lot=px.price * mult,   # the premium: the most it can lose
+            units_per_lot=mult,
+        )
+
+    def resolve_exit(self, fill, direction, exit_ts, exit_underlying):
+        leg = fill.legs[0]
+        px = data.option_price(self.con, self.inst.symbol, fill.expiry, leg.option_type,
+                               leg.strike, exit_ts, self.lookahead)
+        if px is None:
+            return ExitMiss([None])
+        return ExitFill([px.price], px.ts)
+
+    def marker(self, fill, direction, quantity, entry_ts, until):
+        leg = fill.legs[0]
+        series = AsOf(*data.option_series(self.con, self.inst.symbol, fill.expiry,
+                                          leg.option_type, leg.strike, entry_ts, until),
+                      leg.entry_price)
+        return lambda t, _u: self.gross_pnl(direction, fill, [series.at(t)], quantity)
+
+    def gross_pnl(self, direction, fill, prices, quantity):
+        # Bought in both directions: a SHORT signal buys a put, so it gains when
+        # the put's price rises.
+        return (prices[0] - fill.legs[0].entry_price) * quantity
+
+
 class FuturesVehicle(Vehicle):
     instrument_type = "futures"
 
@@ -389,4 +445,6 @@ _VEHICLES = {"options": OptionsVehicle, "futures": FuturesVehicle, "spot": SpotV
 
 
 def make_vehicle(cell: Cell, con, lookahead: int) -> Vehicle:
+    if cell.params.spread_type == "long_option":
+        return LongOptionVehicle(cell, con, lookahead)
     return _VEHICLES[cell.instrument.instrument_type](cell, con, lookahead)

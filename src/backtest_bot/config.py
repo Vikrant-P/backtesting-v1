@@ -230,7 +230,7 @@ class Parameters(BaseModel):
     days_to_expiry: _grid(NonNegInt) | None = None
     force_close_before_days_remain_expiry: _grid(NonNegInt) | None = None
     hedge_strikes_away: _grid(PosInt) | None = None
-    spread_type: _grid(Literal["credit", "debit"]) = "credit"
+    spread_type: _grid(Literal["credit", "debit", "long_option"]) = "credit"
     hedge_mode: _grid(Literal["strikes", "pct", "stop"]) | None = None
     hedge_otm_strikes: _grid(PosInt) | None = None
     hedge_otm_pct: _grid(PosFloat) | None = None
@@ -307,10 +307,12 @@ class RunConfig(BaseModel):
                     continue  # bad spelling: already reported on the key itself
                 if problem:
                     problems.append(f"parameters: {problem}")
-        if "options" in types and p.hedge_strikes_away is None:
+        if ("options" in types and p.hedge_strikes_away is None
+                and {"credit", "debit"} & set(p.values("spread_type"))):
+            # long_option buys one ATM option: it has no OTM leg to place.
             problems.append(
                 "parameters.hedge_strikes_away is required when an options "
-                "instrument is configured")
+                "instrument is configured with spread_type credit or debit")
         if "futures_hedged" in types:
             if p.hedge_mode is None:
                 problems.append(
@@ -387,7 +389,7 @@ class Params:
     enable_long_positions: bool = True
     enable_short_positions: bool = True
     stop_check_timeframe: str = DEFAULT_STOP_CHECK   # after the originals: keeps positional use stable
-    spread_type: str | None = None                   # options: "credit" or "debit"
+    spread_type: str | None = None                   # options: credit, debit or long_option
     hedge_mode: str | None = None                    # futures_hedged only (§7d)
     hedge_otm_strikes: int | None = None             # hedge_mode strikes only
     hedge_otm_pct: float | None = None               # hedge_mode pct only
@@ -411,6 +413,8 @@ class Params:
             parts.append(f"hedge{self.hedge_strikes_away}")
         if self.spread_type == "debit":
             parts.append("debit")
+        elif self.spread_type == "long_option":
+            parts.append("longopt")
         if self.hedge_mode == "strikes":
             parts.append(f"fhs{self.hedge_otm_strikes}")
         elif self.hedge_mode == "pct":
@@ -468,6 +472,10 @@ def expand_grid(cfg: RunConfig) -> list[Cell]:
                 continue  # both directions off: could never trade
             if not kv["enable_long_sma_filter"]:
                 kv["long_sma_filter_period"] = None
+            if kv.get("spread_type") == "long_option":
+                # One bought ATM option: no OTM leg, so the hedge distance
+                # collapses and identical cells dedupe.
+                kv["hedge_strikes_away"] = None
             if "hedge_mode" in kv:
                 # Each mode keeps only its own value key, so unused values collapse.
                 if kv["hedge_mode"] != "strikes":

@@ -20,7 +20,8 @@ Example (Nifty 50):
 09:15   spot 24600   SMA14 24750     → no signal (below SMA)
 13:15   spot 24800   SMA14 24780     → close crossed above SMA → LONG signal
                                      → open bull put spread on NIFTY options
-                                       (bull call spread with spread_type: debit)
+                                       (bull call spread with spread_type: debit,
+                                        a bought ATM call with spread_type: long_option)
                                      → trail stop computed from NIFTY spot = 24650
                                      → hold until NIFTY spot breaches 24650
 ```
@@ -192,8 +193,8 @@ Lookup details:
 
 - The window `[ts, ts + data_lookahead]` is inclusive at both ends.
 - The **first** row in the window decides. If its `close` is `NULL`, the lookup is a skip, even when a later row in the window has a price.
-- **Options entry** uses one anchor minute for both legs. The anchor is the earliest minute in the window with any non-`NULL` close for that `(symbol, expiry, option_type)`. Strikes are the distinct strikes with a non-`NULL` close at the anchor. Both legs are priced at the anchor.
-- **Options exit** looks up each leg independently over the full window, short leg first. The two legs can match different minutes.
+- **Options entry** uses one anchor minute for both legs (or the single leg of a long option). The anchor is the earliest minute in the window with any non-`NULL` close for that `(symbol, expiry, option_type)`. Strikes are the distinct strikes with a non-`NULL` close at the anchor. Every leg is priced at the anchor.
+- **Options exit** looks up each leg independently over the full window, the sold leg first. The two legs can match different minutes.
 - The matched minute of each exit lookup is kept: the latest of them is the trade's **exit fill timestamp**, used by the equity look-ahead guard (§7c).
 
 **Entry-side failure** → signal skipped, reason `no_data_entry`, no position opened. Skipped signals do not block a later fresh cross.
@@ -229,8 +230,8 @@ With the filter on, a LONG needs the close above **both** SMAs and a SHORT needs
 
 | Direction | Condition | Options action | Futures action | Spot action |
 |---|---|---|---|---|
-| Long | Close crosses **above** the long trigger line | Open **bull put spread** (credit) or **bull call spread** (debit), §6 | **Buy** futures contract | **Buy** |
-| Short | Close crosses **below** the short trigger line | Open **bear call spread** (credit) or **bear put spread** (debit), §6 | **Short** futures contract | **Short** |
+| Long | Close crosses **above** the long trigger line | Open **bull put spread** (credit), **bull call spread** (debit) or **buy an ATM call** (long_option), §6 | **Buy** futures contract | **Buy** |
+| Short | Close crosses **below** the short trigger line | Open **bear call spread** (credit), **bear put spread** (debit) or **buy an ATM put** (long_option), §6 | **Short** futures contract | **Short** |
 
 - The rule is the live bot's `sma_cross` (trading-bot-v4). On candle `t`:
   - **LONG:** `close[t-1] <= long_line[t-1]` and `close[t] > long_line[t]`
@@ -387,6 +388,8 @@ With `stop_check_timeframe: 15m` and a `1h` signal, only the closes of the 09:15
 
 ## 6. Options Execution (Simulated)
 
+The `spread_type` grid key (§10, options only, default `credit`) chooses what an options signal trades: a two-leg vertical spread (`credit` or `debit`), or a single bought option (`long_option`, see "Long option" at the end of this section).
+
 ### Contract selection
 
 - **Expiry:** nearest expiry in `option_expiries` that is at least `days_to_expiry` **calendar days** out from the entry date.
@@ -439,6 +442,27 @@ For a credit spread the sold leg is the ATM leg, so `net_credit_at_entry` is pos
 ### Spread exit
 
 Both legs are closed together at the same timestamp when the trailing stop triggers or force-close fires.
+
+### Long option (`spread_type: long_option`)
+
+One option is bought; nothing is sold against it.
+
+| Signal | Option bought |
+|---|---|
+| Long | ATM `CALL` |
+| Short | ATM `PUT` |
+
+- **Contract:** the same expiry and ATM rule as the spreads ("Contract selection" above): the nearest expiry at least `days_to_expiry` calendar days out, and the listed strike nearest to spot at the entry anchor (tie → lower strike). There is no OTM leg, so `hedge_strikes_away` does not apply. A missing OTM strike can't skip the trade.
+- **Fills:** entry buys the option at the anchor; exit sells it via the same per-leg lookup as a spread leg (§2). An unresolvable price is `no_data_entry` / `no_data_exit` as usual. A premium of zero or less at entry is a stale quote and is skipped as `no_data_entry`.
+- **Quantity:** `lots × contract_multiplier`, as above. Margin per lot is the premium paid (§7c), which is the most the position can lose.
+- **P&L:** the option is bought in both directions, so a SHORT signal gains when its put's price rises:
+
+```
+gross_pnl = (option_price_exit − option_price_entry) × quantity
+net_pnl   = gross_pnl − total_costs   (§9)
+```
+
+- **Exit:** unchanged: the ATR trailing stop on spot (§4) or force-close before expiry (§8). There is no stop or target on the premium itself.
 
 ---
 
@@ -494,6 +518,7 @@ Every instrument type sizes the same way. Each type defines how many units make 
 |---|---|---|
 | Options credit spread | `contract_multiplier` | `abs(atm_strike − otm_strike) × contract_multiplier`: the spread's maximum loss, ignoring the credit received (slightly conservative) |
 | Options debit spread | `contract_multiplier` | `(atm_price − otm_price) × contract_multiplier`: the net debit paid, which is the spread's maximum loss |
+| Options long option | `contract_multiplier` | `option entry fill × contract_multiplier`: the premium paid, which is the maximum loss |
 | Futures | `contract_multiplier` | `margin_pct × futures entry fill × contract_multiplier` |
 | Spot | 1 | the entry fill: 100%, no leverage |
 | Futures + option hedge (§7d) | `contract_multiplier` | `(margin_pct × futures entry fill + option entry fill) × contract_multiplier`: futures margin plus the premium paid. No hedge margin benefit is modelled (slightly conservative) |
@@ -603,7 +628,7 @@ Slippage is not modeled (only `close` prices are available), but **transaction c
 - Positions are always squared off before expiry (§8), never exercised, so the higher "bought & exercised" STT rate does not apply. The same exclusion covers spot: spot positions are never exercised either.
 - Spot exclusion notes: the **BSE** rates present in the source rate sheet (`docs/zerodha_charges.csv`) are unused — the engine trades NSE symbols. The **Equity Intraday** column is unused: spot trades are charged **delivery rates always** (§7b) — a same-day round trip still pays the delivery table, slightly overcharging real intraday behavior; accepted.
 - Turnover / premium = `price × quantity` at that leg's fill, where `quantity = lots × units per lot` (§7c).
-- A two-leg spread therefore incurs brokerage on 2 orders at entry and 2 at exit.
+- A two-leg spread therefore incurs brokerage on 2 orders at entry and 2 at exit. A long option incurs 1 at entry (buy) and 1 at exit (sell).
 - A `futures_hedged` trade (§7d) charges its futures orders at the futures rates and its option orders at the options rates.
 - `cost_model_enabled` config flag can disable costs entirely for a pure signal-P&L comparison run. Defaults to **on**. With costs off, every charge is `0.0` (not `NA`) and `net_pnl = gross_pnl`.
 
@@ -614,7 +639,7 @@ Charges are computed **per order**, then each charge is summed across the trade'
 - STT is rounded half-up to the whole rupee (`floor(x + 0.5)`).
 - Transaction, SEBI, stamp duty and futures brokerage use `round(x, 2)` on the float product.
 - GST is `round(0.18 × (brokerage + SEBI + transaction), 2)`, using the already-rounded components.
-- Options orders, in this order and whatever the direction: short leg entry (sell), hedge leg entry (buy), short leg exit (buy), hedge leg exit (sell). Futures and spot: entry then exit, buy-then-sell for LONG, sell-then-buy for SHORT. Futures + option hedge: option entry (buy), futures entry, futures exit, option exit (sell).
+- Options spread orders, in this order and whatever the direction: bought leg entry (buy), sold leg entry (sell), sold leg exit (buy back), bought leg exit (sell). Long option: entry (buy), exit (sell). Futures and spot: entry then exit, buy-then-sell for LONG, sell-then-buy for SHORT. Futures + option hedge: option entry (buy), futures entry, futures exit, option exit (sell).
 - `total_costs = brokerage + STT + transaction + SEBI + stamp + GST`, summed in that order. `gross_pnl` is never rounded.
 
 ---
@@ -631,7 +656,7 @@ parameters:
   atr_multiplier: [2.5, 3.0]
   days_to_expiry: 14
   hedge_strikes_away: 4
-  spread_type: [credit, debit]
+  spread_type: [credit, debit, long_option]
   hedge_mode: [strikes, pct, stop]
   hedge_otm_strikes: [2, 4]
   hedge_otm_pct: 1.5
@@ -652,8 +677,8 @@ parameters:
 | `stop_check_timeframe` | all | no, default `5m` (§4) |
 | `days_to_expiry` | options, futures, futures_hedged | when any of those instruments is configured |
 | `force_close_before_days_remain_expiry` | options, futures, futures_hedged | when any of those instruments is configured |
-| `hedge_strikes_away` | options | when any options instrument is configured |
-| `spread_type` | options | no, default `credit`: `credit` or `debit` (§6) |
+| `hedge_strikes_away` | options, credit/debit spreads | when any options instrument is configured and `spread_type` includes `credit` or `debit` |
+| `spread_type` | options | no, default `credit`: `credit`, `debit` or `long_option` (§6) |
 | `hedge_mode` | futures_hedged | when any futures_hedged instrument is configured: `strikes`, `pct` or `stop` (§7d) |
 | `hedge_otm_strikes` | futures_hedged, mode `strikes` only | when `hedge_mode` includes `strikes` |
 | `hedge_otm_pct` | futures_hedged, mode `pct` only | when `hedge_mode` includes `pct` |
@@ -677,7 +702,7 @@ parameters:
 
 Deterministic, built from the cell's applicable keys in a fixed order:
 
-- options: `tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1`; with `spread_type: debit`, `_debit` after `hedge`: `tf4h_sma7_atr24_mult3_dte14_hedge4_debit_fcbd1`. `credit` adds nothing, so existing `combo_id`s are unchanged.
+- options: `tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1`; with `spread_type: debit`, `_debit` after `hedge`: `tf4h_sma7_atr24_mult3_dte14_hedge4_debit_fcbd1`. `credit` adds nothing, so existing `combo_id`s are unchanged. With `spread_type: long_option`, `hedge_strikes_away` does not apply, so `hedge…` is dropped and `_longopt` takes its place: `tf4h_sma7_atr24_mult3_dte14_longopt_fcbd1`. A list of `hedge_strikes_away` values therefore gives one `long_option` cell, not one per value.
 - futures: `tf4h_sma7_atr24_mult3_dte14_fcbd1`
 - spot: `tf4h_sma7_atr24_mult3`
 - futures_hedged: `tf4h_sma7_atr24_mult3_dte14_fhs4_fcbd1` (`hedge_mode: strikes`, `hedge_otm_strikes: 4`), `…_dte14_fhp1.5_fcbd1` (`pct`, 1.5), `…_dte14_fhstop_fcbd1` (`stop`)
@@ -765,7 +790,7 @@ One row per signal (filled or skipped):
 
 - `combo_id`, `instrument`, `instrument_type`, `direction`, `entry_ts`, `exit_ts`
 - underlying `entry_price` (spot), `initial_stop`, `final_trailing_stop`
-- per-leg detail for up to two legs. `leg1_*` is the ATM leg of a spread (sold for credit, bought for debit), the future of a `futures_hedged` trade, or the only leg of a futures or spot trade; `leg2_*` is the OTM leg of a spread or the bought option of a `futures_hedged` trade (`NA` otherwise). Each leg has `side` (buy/sell), `option_type`, `strike`, `expiry`, entry price and exit price (`NA` where a field doesn't apply, e.g. `strike` for futures)
+- per-leg detail for up to two legs. `leg1_*` is the ATM leg of a spread (sold for credit, bought for debit), the bought option of a long option, the future of a `futures_hedged` trade, or the only leg of a futures or spot trade; `leg2_*` is the OTM leg of a spread or the bought option of a `futures_hedged` trade (`NA` otherwise). Each leg has `side` (buy/sell), `option_type`, `strike`, `expiry`, entry price and exit price (`NA` where a field doesn't apply, e.g. `strike` for futures)
 - `lots`, `quantity` (`lots × units per lot`), `margin_required`, `equity_at_entry` (§7c)
 - `gross_pnl`, cost breakdown (brokerage, STT, transaction, SEBI, stamp duty, GST), `total_costs`, `net_pnl`
 - `worst_open_pnl` — lowest unrealised gross P&L while open (see "Mark-to-market drawdown")
@@ -919,5 +944,6 @@ v1 matches the original engine (`backtesting-sma`) except for:
 13. **Re-entry at the exit boundary (§3)** — a cross whose signal candle ends exactly when a check candle's breach exits can enter at that moment. The original required the entry candle to start strictly after the exit. Affects `immediate`; `strict_reset` arming is unchanged.
 14. **Debit spreads (§6, §7c, §10)** — new `spread_type` grid key, options only. `credit` (the default) is the original bull put / bear call spread, unchanged. `debit` trades a bull call spread on LONG and a bear put spread on SHORT, with margin equal to the net debit paid. With `credit`, output is byte-identical to the engine before this change.
 15. **Futures + option hedge (§7d)** — new `futures_hedged` instrument type and grid keys `hedge_mode`, `hedge_otm_strikes` and `hedge_otm_pct`. `run_config.csv` gains those three columns (`NA` for the other types); every other type's trades, `combo_id`s and costs are unchanged.
+16. **Long option (§6, §7c, §10)** — new `spread_type` value `long_option`: a LONG buys the ATM call, a SHORT buys the ATM put, with margin equal to the premium paid. `hedge_strikes_away` is not used by these cells and is no longer required when `long_option` is the only `spread_type`. `run_config.csv` gains a `spread_type` column (`NA` for non-options types); trades, `combo_id`s and costs of every other cell are unchanged.
 
 **Checking v1 against the original:** up to commit `df42513` (changes 1–10), with sizing off, the filter off, `strict_reset` and the same parameters, options and futures trade logs matched the original trade for trade: same entries, exits, prices, P&L and costs. The original was run with one combo per config (change 8), and spot was excluded because its sizing changed. Changes 11–13 alter exits and entries by design, so `tests/test_oracle.py` is now skipped. Each difference between `df42513` and the current engine on the real data was traced to one of changes 11–13 (see `docs/TESTING.md`).

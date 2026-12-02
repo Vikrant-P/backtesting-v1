@@ -466,6 +466,92 @@ def test_credit_short_is_a_bear_call_spread(market):
     assert r.margin_required == 5.0 * 50
 
 
+# --- options: long option (spread_type: long_option) ---------------------------------
+
+LONG_OPT = {"spread_type": "long_option"}
+
+
+def test_long_option_long_buys_the_atm_call(market):
+    db = options_world(market, {95.0: 10.0, 100.0: 7.0, 105.0: 4.0, 110.0: 2.0}, "CALL",
+                       exit_ladder={95.0: 8.0, 100.0: 5.0, 105.0: 3.0, 110.0: 1.5})
+    res = one(run_engine(make_cfg(db, OPT, LONG_OPT)))
+    assert res.cell.combo_id.endswith("_dte7_longopt_fcbd1")
+    r = res.rows[0]
+    (leg,) = r.fill.legs
+    # spot 103: nearest listed strike 105, bought; nothing sold against it
+    assert (leg.option_type, leg.strike, leg.side, leg.entry_price) == ("CALL", 105.0, "buy", 4.0)
+    assert leg.expiry == date(2020, 1, 16)
+    assert r.exit_prices == [3.0]
+    assert r.gross_pnl == (3.0 - 4.0) * 50                        # -50
+    assert r.margin_required == 4.0 * 50                          # the premium paid
+    assert r.costs == trade_costs([("options", 4.0, 50, "buy"), ("options", 3.0, 50, "sell")])
+    assert r.net_pnl == r.gross_pnl - r.costs.total
+
+
+def test_long_option_short_buys_the_atm_put(market):
+    db = short_options_world(market, {90.0: 1.0, 95.0: 2.0, 100.0: 4.0, 105.0: 7.0},
+                             {90.0: 3.0, 95.0: 4.5, 100.0: 6.0, 105.0: 9.0}, "PUT")
+    r = one(run_engine(make_cfg(db, OPT, {**LONG_OPT, "enable_long_positions": False}))).rows[0]
+    assert (r.direction, r.exit_reason) == ("SHORT", "force_close")
+    (leg,) = r.fill.legs
+    # spot 100: ATM 100 PUT bought
+    assert (leg.option_type, leg.strike, leg.side, leg.entry_price) == ("PUT", 100.0, "buy", 4.0)
+    assert r.exit_prices == [6.0]
+    assert r.gross_pnl == (6.0 - 4.0) * 50          # a bought put gains when its price rises
+    assert r.margin_required == 4.0 * 50
+
+
+def test_long_option_needs_no_otm_strike(market):
+    # Only the ATM strike is listed: a spread would skip, the long option fills.
+    db = options_world(market, {105.0: 4.0}, "CALL", exit_ladder={105.0: 3.0})
+    r = one(run_engine(make_cfg(db, OPT, LONG_OPT))).rows[0]
+    assert [leg.strike for leg in r.fill.legs] == [105.0]
+    assert r.exit_reason == "trailing_stop"
+
+
+def test_long_option_strike_tie_goes_to_the_lower_strike(market):
+    db = options_world(market, {100.0: 5.0, 106.0: 2.0}, "CALL",
+                       exit_ladder={100.0: 4.0, 106.0: 1.0})
+    r = one(run_engine(make_cfg(db, OPT, LONG_OPT))).rows[0]
+    assert r.fill.legs[0].strike == 100.0           # spot 103: 100 and 106 both 3 away
+
+
+def test_long_option_zero_premium_is_no_data_entry(market):
+    db = options_world(market, {100.0: 0.0, 105.0: 0.0, 110.0: 0.0}, "CALL")
+    r = one(run_engine(make_cfg(db, OPT, LONG_OPT))).rows[0]
+    assert r.exit_reason == "no_data_entry"
+
+
+def test_long_option_missing_exit_price_is_no_data_exit(market):
+    db = options_world(market, {100.0: 7.0, 105.0: 4.0, 110.0: 2.0}, "CALL",
+                       exit_ladder={100.0: 5.0, 110.0: 1.5})
+    r = one(run_engine(make_cfg(db, OPT, LONG_OPT))).rows[0]
+    assert r.exit_reason == "no_data_exit"
+    assert r.gross_pnl is None and r.costs is None
+
+
+def test_long_option_dynamic_sizing_uses_the_premium(market):
+    db = options_world(market, {100.0: 7.0, 105.0: 4.0, 110.0: 2.0}, "CALL",
+                       exit_ladder={100.0: 5.0, 105.0: 3.0, 110.0: 1.5})
+    inst = {**OPT, "starting_capital": 1000.0}
+    r = one(run_engine(make_cfg(db, inst, LONG_OPT, dynamic_position_sizing=True,
+                                margin_utilization=0.5))).rows[0]
+    assert r.lots == 2                       # floor(1000 × 0.5 / (4 × 50))
+    assert r.margin_required == 2 * 4.0 * 50
+
+
+def test_long_option_trade_record_has_no_second_leg(market):
+    from backtest_bot.report import trade_record
+    db = options_world(market, {100.0: 7.0, 105.0: 4.0, 110.0: 2.0}, "CALL",
+                       exit_ladder={100.0: 5.0, 105.0: 3.0, 110.0: 1.5})
+    res = one(run_engine(make_cfg(db, OPT, LONG_OPT)))
+    rec = trade_record(res.cell, res.rows[0])
+    assert (rec["leg1_side"], rec["leg1_option_type"], rec["leg1_strike"]) == ("buy", "CALL", 105.0)
+    assert (rec["leg1_entry_price"], rec["leg1_exit_price"]) == (4.0, 3.0)
+    assert all(rec[f"leg2_{k}"] is None for k in
+               ("side", "option_type", "strike", "expiry", "entry_price", "exit_price"))
+
+
 # --- re-entry timing (CHANGE 7) -------------------------------------------------------
 
 def test_immediate_reentry_opens_on_its_real_entry_bar(market):

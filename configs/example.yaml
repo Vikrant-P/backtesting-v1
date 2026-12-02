@@ -38,7 +38,7 @@ workers: 4                    # (optional) [1] parallel sweep threads
 
 instrument_list:
   - symbol: NIFTY
-    instrument_type: options          # vertical spread; credit or debit set by spread_type
+    instrument_type: options          # spread or one bought option: set by spread_type
     starting_capital: 70000          # capital base for equity, sizing and returns
     lot_size: 1                       # lots per trade when dynamic sizing is off
     contract_multiplier: 65           # units per lot (use the lot size for the tested period)
@@ -92,7 +92,9 @@ parameters:
   spread_type: credit                       # (optional) [credit] options only:
                                             #   credit: LONG bull put / SHORT bear call (ATM sold)
                                             #   debit:  LONG bull call / SHORT bear put (ATM bought)
-                                            #   [credit, debit] runs both side by side
+                                            #   long_option: LONG buys the ATM call / SHORT the ATM put (one leg;
+                                            #                hedge_strikes_away not used, margin = premium)
+                                            #   [credit, debit, long_option] runs them side by side
   hedge_mode: [strikes, pct, stop]          # futures_hedged: how the option strike is picked
                                             #   strikes: hedge_otm_strikes listed strikes out from ATM
                                             #   pct:     hedge_otm_pct % out from the entry price

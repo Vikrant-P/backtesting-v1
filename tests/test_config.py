@@ -342,3 +342,41 @@ def test_spread_type_validation(bad):
 def test_spread_type_is_not_an_instrument_key():
     found = problems(make_cfg(instrument=dict(OPTIONS, spread_type="debit")))
     assert any("spread_type" in p and "unknown key" in p for p in found)
+
+
+# --- spread_type: long_option (one bought ATM option) ------------------------------
+
+def test_long_option_combo_id_drops_the_hedge_distance():
+    (cell,) = _cells([OPTIONS], spread_type="long_option")
+    assert cell.params.hedge_strikes_away is None
+    assert cell.combo_id == "tf4h_sma2_atr1_mult1_dte7_longopt_fcbd1"
+
+
+def test_long_option_collapses_hedge_values():
+    cells = _cells([OPTIONS], spread_type=["credit", "long_option"],
+                   hedge_strikes_away=[2, 4])
+    assert [c.combo_id for c in cells] == [
+        "tf4h_sma2_atr1_mult1_dte7_hedge2_fcbd1",
+        "tf4h_sma2_atr1_mult1_dte7_longopt_fcbd1",
+        "tf4h_sma2_atr1_mult1_dte7_hedge4_fcbd1"]
+    assert [c.params.spread_type for c in cells] == ["credit", "long_option", "credit"]
+
+
+def test_long_option_alone_needs_no_hedge_strikes_away():
+    cfg = make_cfg(instrument=OPTIONS, parameters={"spread_type": "long_option"})
+    del cfg["parameters"]["hedge_strikes_away"]
+    (cell,) = expand_grid(parse_config(cfg))
+    assert cell.combo_id == "tf4h_sma2_atr1_mult1_dte7_longopt_fcbd1"
+
+
+@pytest.mark.parametrize("spread", ["credit", "debit", ["long_option", "debit"]])
+def test_hedge_strikes_away_still_required_for_spreads(spread):
+    cfg = make_cfg(instrument=OPTIONS, parameters={"spread_type": spread})
+    del cfg["parameters"]["hedge_strikes_away"]
+    assert any("hedge_strikes_away is required" in p for p in problems(cfg))
+
+
+def test_long_option_is_ignored_by_other_types():
+    cells = _cells([FUTURES, SPOT], spread_type=["credit", "long_option"])
+    assert len(cells) == 2
+    assert all(c.params.spread_type is None for c in cells)
