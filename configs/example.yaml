@@ -37,19 +37,19 @@ workers: 4                    # (optional) [1] parallel sweep threads
 # ---------------------------------------------------------------------------
 
 instrument_list:
-  - symbol: NIFTY
-    instrument_type: options          # spread or one bought option: set by spread_type
-    starting_capital: 70000          # capital base for equity, sizing and returns
-    lot_size: 1                       # lots per trade when dynamic sizing is off
-    contract_multiplier: 65           # units per lot (use the lot size for the tested period)
-    max_lots: 20                      # (optional) [no cap] lot cap when dynamic sizing is on
-
 #  - symbol: NIFTY
-#    instrument_type: futures
-#    starting_capital: 220000
-#    lot_size: 1
-#    contract_multiplier: 65
-#    margin_pct: 0.12                  # futures only: margin as a share of contract value
+#    instrument_type: options          # spread or one bought option: set by spread_type
+#    starting_capital: 70000          # capital base for equity, sizing and returns
+#    lot_size: 1                       # lots per trade when dynamic sizing is off
+#    contract_multiplier: 65           # units per lot (use the lot size for the tested period)
+#    max_lots: 5                      # (optional) [no cap] lot cap when dynamic sizing is on
+
+  - symbol: NIFTY
+    instrument_type: futures
+    starting_capital: 220000
+    lot_size: 1
+    contract_multiplier: 65
+    margin_pct: 0.12                  # futures only: margin as a share of contract value
 #    max_lots: 10                      # (optional) [no cap]
 
   # Futures hedged with a bought option: LONG buys the future + a put, SHORT sells
@@ -67,8 +67,8 @@ instrument_list:
   # It takes no contract_multiplier or margin_pct. Uncomment to add it to the run.
 #   - symbol: NIFTY
 #     instrument_type: spot
-#     starting_capital: 30000
-#     lot_size: 10                    # shares per trade when dynamic sizing is off
+#     starting_capital: 20000
+#     lot_size: 2                    # shares per trade when dynamic sizing is off
 #     max_lots: 50                    # (optional) [no cap]
 
 # ---------------------------------------------------------------------------
@@ -77,52 +77,52 @@ instrument_list:
 # ---------------------------------------------------------------------------
 
 parameters:
-  timeframe: [1h]                       # signal timeframe: 1h, 2h, 4h or 1d
-  sma_period: [7]
-  atr_period: 24
-  atr_multiplier: [1.5]                      # trailing stop distance = ATR × this
-  stop_check_timeframe: 5m                  # (optional) [5m] candle whose close is tested against
-                                            #   the stop: 5m, 15m, 30m, 1h, ... A multiple of 5m;
-                                            #   timeframe must be a whole multiple of it
-  days_to_expiry: 8                       # options, futures: nearest expiry at least this many
-                                            # calendar days after entry
-  force_close_before_days_remain_expiry: 1  # options, futures: force-close this many calendar
-                                            # days before expiry
-  hedge_strikes_away: [6,7,8]                     # options: hedge leg this many listed strikes from ATM
-  spread_type: credit                       # (optional) [credit] options only:
-                                            #   credit: LONG bull put / SHORT bear call (ATM sold)
-                                            #   debit:  LONG bull call / SHORT bear put (ATM bought)
-                                            #   long_option: LONG buys the ATM call / SHORT the ATM put (one leg;
-                                            #                hedge_strikes_away not used, margin = premium)
-                                            #   [credit, debit, long_option] runs them side by side
-  hedge_mode: [strikes, pct, stop]          # futures_hedged: how the option strike is picked
-                                            #   strikes: hedge_otm_strikes listed strikes out from ATM
-                                            #   pct:     hedge_otm_pct % out from the entry price
-                                            #   stop:    the listed strike nearest the initial stop
-  hedge_otm_strikes: [2, 4]                 # futures_hedged, mode strikes only
-  hedge_otm_pct: [1, 2]                     # futures_hedged, mode pct only
-                                            #   these three give 2 + 2 + 1 = 5 hedge variants
-  enable_long_sma_filter: [true]     # (optional) [false] require close beyond both SMAs
-  long_sma_filter_period: 50                # (optional) [50] used only where the filter is on
-  enable_long_positions: true               # (optional) [true] allow LONG entries
-  enable_short_positions: [false]              # (optional) [true] allow SHORT entries
+#  timeframe: [1h]                       # signal timeframe: 1h, 2h, 4h or 1d
+#  sma_period: [14]
+#  atr_period: 24
+#  atr_multiplier: [1.5]                      # trailing stop distance = ATR × this
+#  stop_check_timeframe: 5m                  # (optional) [5m] candle whose close is tested against
+#                                            #   the stop: 5m, 15m, 30m, 1h, ... A multiple of 5m;
+#                                            #   timeframe must be a whole multiple of it
+#  days_to_expiry: 8                       # options, futures: nearest expiry at least this many
+#                                            # calendar days after entry
+#  force_close_before_days_remain_expiry: 1  # options, futures: force-close this many calendar
+#                                            # days before expiry
+#  hedge_strikes_away: [6]                     # options: hedge leg this many listed strikes from ATM
+#  spread_type: [credit]                       # (optional) [credit] options only:
+#                                            #   credit: LONG bull put / SHORT bear call (ATM sold)
+#                                            #   debit:  LONG bull call / SHORT bear put (ATM bought)
+#                                            #   long_option: LONG buys the ATM call / SHORT the ATM put (one leg;
+#                                            #                hedge_strikes_away not used, margin = premium)
+#                                            #   [credit, debit, long_option] runs them side by side
+#  hedge_mode: [strikes, pct, stop]          # futures_hedged: how the option strike is picked
+#                                            #   strikes: hedge_otm_strikes listed strikes out from ATM
+#                                            #   pct:     hedge_otm_pct % out from the entry price
+#                                            #   stop:    the listed strike nearest the initial stop
+#  hedge_otm_strikes: [2, 4]                 # futures_hedged, mode strikes only
+#  hedge_otm_pct: [1, 2]                     # futures_hedged, mode pct only
+#  enable_long_sma_filter: [true]     # (optional) [false] require close beyond both SMAs
+#  long_sma_filter_period: 50                # (optional) [50] used only where the filter is on
+#  enable_long_positions: true               # (optional) [true] allow LONG entries
+#  enable_short_positions: [false]              # (optional) [true] allow SHORT entries
                                             #   e.g. [true, false] compares long+short with
                                             #   long-only; a combination with both false is skipped
 
 
-#  timeframe: [ 1h,4h ]                       # signal timeframe: 1h, 2h, 4h or 1d
-#  sma_period: [ 7,14 ]
-#  atr_period: 24
-#  atr_multiplier: [ 1.5,2.0,2.5,3.0,3.5 ]                      # trailing stop distance = ATR × this
-#  days_to_expiry: [7,8]                        # options, futures: nearest expiry at least this many
-#  # calendar days after entry
-#  force_close_before_days_remain_expiry: 1  # options, futures: force-close this many calendar
-#  # days before expiry
-#  hedge_strikes_away: [2,4,6]                     # options: hedge leg this many listed strikes from ATM
-#  enable_long_sma_filter: [ false,true ]     # (optional) [false] require close beyond both SMAs
-#  long_sma_filter_period: 50                # (optional) [50] used only where the filter is on
-#  enable_long_positions: true               # (optional) [true] allow LONG entries
-#  enable_short_positions: [ false,true ]              # (optional) [true] allow SHORT entries
+  timeframe: [ 1h,4h ]                       # signal timeframe: 1h, 2h, 4h or 1d
+  sma_period: [ 7,14 ]
+  atr_period: 24
+  atr_multiplier: [ 1.5,2.0,2.5,3.0,3.5 ]                      # trailing stop distance = ATR × this
+  spread_type: [credit]
+  days_to_expiry: [7,8]                        # options, futures: nearest expiry at least this many
+  # calendar days after entry
+  force_close_before_days_remain_expiry: 1  # options, futures: force-close this many calendar
+  # days before expiry
+  hedge_strikes_away: [4,6,8]                     # options: hedge leg this many listed strikes from ATM
+  enable_long_sma_filter: [ false,true ]     # (optional) [false] require close beyond both SMAs
+  long_sma_filter_period: 50                # (optional) [50] used only where the filter is on
+  enable_long_positions: true               # (optional) [true] allow LONG entries
+  enable_short_positions: [ false,true ]              # (optional) [true] allow SHORT entries
   #   e.g. [true, false] compares long+short with
   #   long-only; a combination with both false is skipped
 
