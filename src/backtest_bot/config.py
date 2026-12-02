@@ -69,7 +69,10 @@ def check_timeframe_problem(signal_tf: str, check_tf: str) -> str | None:
         return (f"timeframe {signal_tf} is not a whole multiple of "
                 f"stop_check_timeframe {check_tf}")
     return None
-InstrumentType = Literal["options", "futures", "spot"]
+
+
+InstrumentType = Literal["options", "futures", "spot", "futures_hedged"]
+DERIVATIVE_TYPES = frozenset({"options", "futures", "futures_hedged"})
 
 
 class ConfigError(Exception):
@@ -195,8 +198,16 @@ class SpotInstrument(_InstrumentBase):
     instrument_type: Literal["spot"]
 
 
+class FuturesHedgedInstrument(_InstrumentBase):
+    """A future plus a bought protective option (spec §7d)."""
+
+    instrument_type: Literal["futures_hedged"]
+    contract_multiplier: PosInt
+    margin_pct: Fraction
+
+
 Instrument = Annotated[
-    Union[OptionsInstrument, FuturesInstrument, SpotInstrument],
+    Union[OptionsInstrument, FuturesInstrument, SpotInstrument, FuturesHedgedInstrument],
     Field(discriminator="instrument_type"),
 ]
 
@@ -220,6 +231,9 @@ class Parameters(BaseModel):
     force_close_before_days_remain_expiry: _grid(NonNegInt) | None = None
     hedge_strikes_away: _grid(PosInt) | None = None
     spread_type: _grid(Literal["credit", "debit"]) = "credit"
+    hedge_mode: _grid(Literal["strikes", "pct", "stop"]) | None = None
+    hedge_otm_strikes: _grid(PosInt) | None = None
+    hedge_otm_pct: _grid(PosFloat) | None = None
     enable_long_sma_filter: _grid(bool) = False
     long_sma_filter_period: _grid(PosInt) = 50
     enable_long_positions: _grid(bool) = True
@@ -279,12 +293,12 @@ class RunConfig(BaseModel):
                 "margin_utilization is required when dynamic_position_sizing is true")
         types = {i.instrument_type for i in self.instrument_list}
         p = self.parameters
-        if types & {"options", "futures"}:
+        if types & DERIVATIVE_TYPES:
             for key in ("days_to_expiry", "force_close_before_days_remain_expiry"):
                 if getattr(p, key) is None:
                     problems.append(
-                        f"parameters.{key} is required when an options or futures "
-                        "instrument is configured")
+                        f"parameters.{key} is required when an options, futures or "
+                        "futures_hedged instrument is configured")
         for tf in p.values("timeframe"):
             for chk in p.values("stop_check_timeframe"):
                 try:
@@ -297,6 +311,21 @@ class RunConfig(BaseModel):
             problems.append(
                 "parameters.hedge_strikes_away is required when an options "
                 "instrument is configured")
+        if "futures_hedged" in types:
+            if p.hedge_mode is None:
+                problems.append(
+                    "parameters.hedge_mode is required when a futures_hedged "
+                    "instrument is configured")
+            else:
+                modes = p.values("hedge_mode")
+                if "strikes" in modes and p.hedge_otm_strikes is None:
+                    problems.append(
+                        "parameters.hedge_otm_strikes is required when hedge_mode "
+                        "includes strikes")
+                if "pct" in modes and p.hedge_otm_pct is None:
+                    problems.append(
+                        "parameters.hedge_otm_pct is required when hedge_mode "
+                        "includes pct")
         seen = set()
         for i in self.instrument_list:
             k = (i.symbol, i.instrument_type)
@@ -317,15 +346,19 @@ class RunConfig(BaseModel):
 # Fixed key order: the expansion order and the combo_id order.
 _GRID_KEYS = ("timeframe", "sma_period", "atr_period", "atr_multiplier",
               "stop_check_timeframe", "days_to_expiry", "hedge_strikes_away",
-              "spread_type", "force_close_before_days_remain_expiry",
+              "spread_type", "hedge_mode", "hedge_otm_strikes", "hedge_otm_pct",
+              "force_close_before_days_remain_expiry",
               "enable_long_sma_filter", "long_sma_filter_period",
               "enable_long_positions", "enable_short_positions")
 
+_FUTURES_HEDGE_KEYS = {"hedge_mode", "hedge_otm_strikes", "hedge_otm_pct"}
 _APPLIES = {
-    "options": set(_GRID_KEYS),
-    "futures": set(_GRID_KEYS) - {"hedge_strikes_away", "spread_type"},
-    "spot": set(_GRID_KEYS) - {"days_to_expiry", "hedge_strikes_away", "spread_type",
-                               "force_close_before_days_remain_expiry"},
+    "options": set(_GRID_KEYS) - _FUTURES_HEDGE_KEYS,
+    "futures": set(_GRID_KEYS) - _FUTURES_HEDGE_KEYS - {"hedge_strikes_away", "spread_type"},
+    "spot": set(_GRID_KEYS) - _FUTURES_HEDGE_KEYS - {
+        "days_to_expiry", "hedge_strikes_away", "spread_type",
+        "force_close_before_days_remain_expiry"},
+    "futures_hedged": set(_GRID_KEYS) - {"hedge_strikes_away", "spread_type"},
 }
 
 
@@ -353,8 +386,11 @@ class Params:
     long_sma_filter_period: int | None = None
     enable_long_positions: bool = True
     enable_short_positions: bool = True
-    stop_check_timeframe: str = DEFAULT_STOP_CHECK   # appended: keeps positional use stable
+    stop_check_timeframe: str = DEFAULT_STOP_CHECK   # after the originals: keeps positional use stable
     spread_type: str | None = None                   # options: "credit" or "debit"
+    hedge_mode: str | None = None                    # futures_hedged only (§7d)
+    hedge_otm_strikes: int | None = None             # hedge_mode strikes only
+    hedge_otm_pct: float | None = None               # hedge_mode pct only
 
     @property
     def warmup_candles(self) -> int:
@@ -375,6 +411,12 @@ class Params:
             parts.append(f"hedge{self.hedge_strikes_away}")
         if self.spread_type == "debit":
             parts.append("debit")
+        if self.hedge_mode == "strikes":
+            parts.append(f"fhs{self.hedge_otm_strikes}")
+        elif self.hedge_mode == "pct":
+            parts.append(f"fhp{fmt_num(self.hedge_otm_pct)}")
+        elif self.hedge_mode == "stop":
+            parts.append("fhstop")
         if self.force_close_before_days_remain_expiry is not None:
             parts.append(f"fcbd{self.force_close_before_days_remain_expiry}")
         if self.enable_long_sma_filter:
@@ -390,7 +432,8 @@ class Params:
 class Cell:
     """One sweep cell: an instrument and one parameter combination."""
 
-    instrument: OptionsInstrument | FuturesInstrument | SpotInstrument
+    instrument: (OptionsInstrument | FuturesInstrument | SpotInstrument
+                 | FuturesHedgedInstrument)
     params: Params
     number: int = 0   # 1-based position in the run; summary.csv's `cell` column
     total: int = 0    # cells in the run (sets the zero-padding width)
@@ -425,6 +468,14 @@ def expand_grid(cfg: RunConfig) -> list[Cell]:
                 continue  # both directions off: could never trade
             if not kv["enable_long_sma_filter"]:
                 kv["long_sma_filter_period"] = None
+            if "hedge_mode" in kv:
+                # Each mode keeps only its own value key, so unused values collapse.
+                if kv["hedge_mode"] != "strikes":
+                    kv["hedge_otm_strikes"] = None
+                if kv["hedge_mode"] != "pct":
+                    kv["hedge_otm_pct"] = None
+                elif kv["hedge_otm_pct"] is not None:
+                    kv["hedge_otm_pct"] = float(kv["hedge_otm_pct"])
             kv["atr_multiplier"] = float(kv["atr_multiplier"])
             kv["stop_check_timeframe"] = canonical_timeframe(kv["stop_check_timeframe"])
             seen.setdefault(Params(**kv), None)
@@ -460,7 +511,8 @@ def _clean_loc(loc: tuple) -> str:
         if ("[" in part or part.startswith("constrained-") or part.startswith("function-")
                 or part in ("int", "float", "bool", "str")):
             continue
-        if i > 0 and isinstance(loc[i - 1], int) and part in ("options", "futures", "spot"):
+        if i > 0 and isinstance(loc[i - 1], int) and part in ("options", "futures", "spot",
+                                                         "futures_hedged"):
             continue  # discriminator tag of instrument_list[i]
         out += f".{part}" if out else part
     return out

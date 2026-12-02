@@ -1,6 +1,6 @@
 # Architecture
 
-The bot replays an SMA-crossover strategy over historical NSE data in DuckDB and simulates trades on options spreads, futures or the underlying itself. It is a deterministic batch program: a YAML config goes in through `backtest-bot run`, and a tree of CSV files comes out. The strategy rules live in [backtest-bot-spec.md](backtest-bot-spec.md); this page explains how the code is organised.
+The bot replays an SMA-crossover strategy over historical NSE data in DuckDB and simulates trades on options spreads, futures, futures hedged with a bought option, or the underlying itself. It is a deterministic batch program: a YAML config goes in through `backtest-bot run`, and a tree of CSV files comes out. The strategy rules live in [backtest-bot-spec.md](backtest-bot-spec.md); this page explains how the code is organised.
 
 **The rule that shapes everything:** every decision (SMA, ATR, trailing stop, entry, exit) comes from the underlying's `cash` candles. Option and futures prices are only read to record fills and compute P&L.
 
@@ -16,9 +16,9 @@ All code is in `src/backtest_bot/`, one flat package.
 | `validation.py` | Startup coverage checks for every instrument and timeframe, collected into one error. Warm-up shortage warnings |
 | `indicators.py` | ta-lib SMA, filter SMA and ATR. Builds the long and short trigger lines |
 | `signals.py` | `detect_crosses` (pure) and `SignalBook`, which owns eligibility, direction gating and re-entry arming for one cell |
-| `instruments.py` | One vehicle class per type: `OptionsVehicle`, `FuturesVehicle`, `SpotVehicle`. Each resolves entry and exit fills and knows its margin per lot, gross P&L and chargeable orders. `marker()` values an open position at a bar close |
+| `instruments.py` | One vehicle class per type: `OptionsVehicle`, `FuturesVehicle`, `SpotVehicle`, `FuturesHedgedVehicle` (future + bought option; picks the strike by `hedge_mode`). Each resolves entry and exit fills and knows its margin per lot, gross P&L and chargeable orders. `marker()` values an open position at a bar close |
 | `account.py` | `Account` (equity from realised P&L, with the look-ahead guard) and `size_lots` |
-| `costs.py` | Zerodha charges, per order, with the exact rounding rules |
+| `costs.py` | Zerodha charges, per order, with the exact rounding rules. Each order names its rate table, so a futures_hedged trade charges each leg at its own market's rates |
 | `engine.py` | `run_cell`: the chronological loop for one sweep cell |
 | `metrics.py` | Equity curve, drawdowns (closed-trade and mark-to-market) and the summary row |
 | `report.py` | CSV rendering and writing |

@@ -111,7 +111,7 @@ def test_futures_long_trailing_stop(market):
     assert r.margin_required == 0.12 * 200.0 * 50
     assert r.equity_at_entry == 100000.0
     assert r.gross_pnl == -250.0
-    expected = trade_costs("futures", [(200.0, 50, "buy"), (195.0, 50, "sell")])
+    expected = trade_costs([("futures", 200.0, 50, "buy"), ("futures", 195.0, 50, "sell")])
     assert r.costs == expected
     assert r.net_pnl == -250.0 - expected.total
     assert (r.data_gap_count, r.total_gap_minutes) == (0, 0)
@@ -332,7 +332,7 @@ def test_spot_fixed_lot_size(market):
     assert r.exit_prices == [100.5]                  # breaching bar's close
     assert (r.quantity, r.margin_required) == (10, 1030.0)
     assert r.gross_pnl == (100.5 - 103.0) * 10
-    assert r.costs == trade_costs("spot", [(103.0, 10, "buy"), (100.5, 10, "sell")])
+    assert r.costs == trade_costs([("spot", 103.0, 10, "buy"), ("spot", 100.5, 10, "sell")])
 
 
 def test_spot_open_at_end_has_no_row(market):
@@ -373,8 +373,8 @@ def test_options_bull_put_spread(market):
     assert r.exit_prices == [8.0, 4.0]
     assert r.gross_pnl == ((6.0 - 3.0) - (8.0 - 4.0)) * 50
     assert r.margin_required == 5.0 * 50
-    assert r.costs == trade_costs("options", [(6.0, 50, "sell"), (3.0, 50, "buy"),
-                                              (8.0, 50, "buy"), (4.0, 50, "sell")])
+    assert r.costs == trade_costs([("options", 6.0, 50, "sell"), ("options", 3.0, 50, "buy"),
+                                   ("options", 8.0, 50, "buy"), ("options", 4.0, 50, "sell")])
 
 
 def test_options_null_close_strike_is_not_a_candidate(market):
@@ -404,8 +404,8 @@ def test_debit_long_is_a_bull_call_spread(market):
     assert r.exit_prices == [3.0, 1.5]
     assert r.gross_pnl == ((3.0 - 4.0) + (2.0 - 1.5)) * 50        # -25
     assert r.margin_required == (4.0 - 2.0) * 50                  # net debit paid
-    assert r.costs == trade_costs("options", [(4.0, 50, "buy"), (2.0, 50, "sell"),
-                                              (1.5, 50, "buy"), (3.0, 50, "sell")])
+    assert r.costs == trade_costs([("options", 4.0, 50, "buy"), ("options", 2.0, 50, "sell"),
+                                   ("options", 1.5, 50, "buy"), ("options", 3.0, 50, "sell")])
 
 
 def test_debit_non_positive_net_debit_is_no_data_entry(market):

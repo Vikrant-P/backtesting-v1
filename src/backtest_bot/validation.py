@@ -65,15 +65,14 @@ def validate_coverage(con, cfg: RunConfig, cells: list[Cell]) -> None:
             b = data.cash_bounds(con, sym, tf)
             if not _covers(b, start, end):
                 problems.append(f"{tag} cash {tf}: expected {want}, got {_describe(b)}")
-        if itype == "spot":
-            continue
-        b = data.derivative_bounds(con, itype, sym)
-        if not _covers(b, start, end):
-            problems.append(f"{tag} {itype} table: expected {want}, got {_describe(b)}")
-        b = data.expiry_bounds(con, itype, sym)
-        if not _covers(b, start, end):
-            problems.append(
-                f"{tag} {data.EXPIRY_TABLES[itype]}: expected {want}, got {_describe(b)}")
+        for kind in data.CONTRACT_KINDS[itype]:
+            b = data.derivative_bounds(con, kind, sym)
+            if not _covers(b, start, end):
+                problems.append(f"{tag} {kind} table: expected {want}, got {_describe(b)}")
+            b = data.expiry_bounds(con, kind, sym)
+            if not _covers(b, start, end):
+                problems.append(
+                    f"{tag} {data.EXPIRY_TABLES[kind]}: expected {want}, got {_describe(b)}")
     if problems:
         raise DataValidationError(problems)
 

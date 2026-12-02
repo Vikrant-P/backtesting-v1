@@ -15,8 +15,8 @@ def test_options_order_hand_worked():
 
 
 def test_options_spread_four_orders():
-    c = trade_costs("options", [(150.0, 75, SELL), (120.0, 75, BUY),
-                                (90.0, 75, BUY), (60.0, 75, SELL)])
+    c = trade_costs([("options", 150.0, 75, SELL), ("options", 120.0, 75, BUY),
+                     ("options", 90.0, 75, BUY), ("options", 60.0, 75, SELL)])
     assert c.brokerage == 80.0
     assert c.stt == 17.0 + 7.0               # 16.875 → 17; 0.0015 × 4500 = 6.75 → 7
     assert c.stamp == 0.27 + 0.2             # 0.47000000000000003, not 0.47
@@ -55,10 +55,11 @@ def test_stt_half_up():
 
 
 def test_costs_off_are_zero():
-    c = trade_costs("futures", [(100.0, 50, BUY), (110.0, 50, SELL)], enabled=False)
+    c = trade_costs([("futures", 100.0, 50, BUY), ("futures", 110.0, 50, SELL)],
+                    enabled=False)
     assert c.total == 0.0 and c.brokerage == 0.0
 
 
 def test_total_summation_order():
-    c = trade_costs("futures", [(200.0, 50, BUY), (195.0, 50, SELL)])
+    c = trade_costs([("futures", 200.0, 50, BUY), ("futures", 195.0, 50, SELL)])
     assert c.total == c.brokerage + c.stt + c.transaction + c.sebi + c.stamp + c.gst

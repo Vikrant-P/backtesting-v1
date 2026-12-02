@@ -65,12 +65,17 @@ def order_costs(instrument_type: str, price: float, quantity: int, side: str) ->
     return Costs(brokerage, stt, transaction, sebi, stamp, gst)
 
 
-def trade_costs(instrument_type: str, orders: list[tuple[float, int, str]],
+def trade_costs(orders: list[tuple[str, float, int, str]],
                 enabled: bool = True) -> Costs:
-    """Sum of per-order charges for a trade's orders [(price, quantity, side), ...]."""
+    """Sum of per-order charges for a trade's orders.
+
+    Each order is (rate_type, price, quantity, side): `rate_type` picks the rate
+    table ("options", "futures" or "spot"), so one trade can mix a futures leg
+    and an option leg (spec §7d).
+    """
     if not enabled:
         return ZERO
-    per = [order_costs(instrument_type, p, q, s) for p, q, s in orders]
+    per = [order_costs(t, p, q, s) for t, p, q, s in orders]
     return Costs(
         brokerage=sum(o.brokerage for o in per),
         stt=sum(o.stt for o in per),

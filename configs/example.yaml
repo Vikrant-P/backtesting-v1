@@ -9,7 +9,7 @@
 database_path: /Volumes/micron1TB/options_data/duckDB/market_data.duckdb   # opened read-only
 
 start_date: 2019-04-01        # backtest window; plain dates, start before end
-end_date: 2026-02-17          # the end date's candles are included
+end_date: 2026-11-30          # the end date's candles are included
 
 data_lookahead: 1             # minutes to look forward for an option/futures price before
                               # skipping the trade; >= 1 needed on this data (derivative
@@ -52,6 +52,17 @@ instrument_list:
 #    margin_pct: 0.12                  # futures only: margin as a share of contract value
 #    max_lots: 10                      # (optional) [no cap]
 
+  # Futures hedged with a bought option: LONG buys the future + a put, SHORT sells
+  # the future + buys a call, both on the futures expiry. The strike comes from
+  # the hedge_mode grid key. Margin per lot = margin_pct × future + option premium.
+#  - symbol: NIFTY
+#    instrument_type: futures_hedged
+#    starting_capital: 250000
+#    lot_size: 1
+#    contract_multiplier: 65
+#    margin_pct: 0.12
+#    max_lots: 10                      # (optional) [no cap]
+
   # Spot trades the underlying itself (one lot = one share, margin = full price).
   # It takes no contract_multiplier or margin_pct. Uncomment to add it to the run.
 #   - symbol: NIFTY
@@ -77,15 +88,22 @@ parameters:
                                             # calendar days after entry
   force_close_before_days_remain_expiry: 1  # options, futures: force-close this many calendar
                                             # days before expiry
-  hedge_strikes_away: [2]                     # options: hedge leg this many listed strikes from ATM
+  hedge_strikes_away: [6,7,8]                     # options: hedge leg this many listed strikes from ATM
   spread_type: credit                       # (optional) [credit] options only:
                                             #   credit: LONG bull put / SHORT bear call (ATM sold)
                                             #   debit:  LONG bull call / SHORT bear put (ATM bought)
                                             #   [credit, debit] runs both side by side
-  enable_long_sma_filter: [false]     # (optional) [false] require close beyond both SMAs
+  hedge_mode: [strikes, pct, stop]          # futures_hedged: how the option strike is picked
+                                            #   strikes: hedge_otm_strikes listed strikes out from ATM
+                                            #   pct:     hedge_otm_pct % out from the entry price
+                                            #   stop:    the listed strike nearest the initial stop
+  hedge_otm_strikes: [2, 4]                 # futures_hedged, mode strikes only
+  hedge_otm_pct: [1, 2]                     # futures_hedged, mode pct only
+                                            #   these three give 2 + 2 + 1 = 5 hedge variants
+  enable_long_sma_filter: [true]     # (optional) [false] require close beyond both SMAs
   long_sma_filter_period: 50                # (optional) [50] used only where the filter is on
   enable_long_positions: true               # (optional) [true] allow LONG entries
-  enable_short_positions: [true]              # (optional) [true] allow SHORT entries
+  enable_short_positions: [false]              # (optional) [true] allow SHORT entries
                                             #   e.g. [true, false] compares long+short with
                                             #   long-only; a combination with both false is skipped
 

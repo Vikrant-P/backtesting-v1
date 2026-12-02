@@ -27,7 +27,7 @@ from backtest_bot.costs import trade_costs
 from backtest_bot.data import Candles
 from backtest_bot.indicators import compute_indicators
 from backtest_bot.instruments import EntryFill, ExitFill, Marker, Vehicle
-from backtest_bot.signals import LONG, Signal, SignalBook
+from backtest_bot.signals import LONG, Signal, SignalBook, initial_stop
 
 BAR = timedelta(minutes=5)
 MARKET_START = 9 * 60 + 15     # NSE regular session in minutes after midnight:
@@ -214,9 +214,7 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
                                  INSUFFICIENT_MARGIN, fill=fill, lots=0, quantity=0,
                                  equity_at_entry=equity))
             return None
-        atr_dist = sig.atr_at_crossover * mult
-        stop0 = (sig.entry_ref_price - atr_dist if sig.direction == LONG
-                 else sig.entry_ref_price + atr_dist)
+        stop0 = initial_stop(sig, mult)
         fc_day = (force_close_day(fill.expiry, p.force_close_before_days_remain_expiry,
                                   trading_days, sig.entry_ts.date())
                   if fill.expiry is not None else None)
@@ -245,8 +243,7 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
         else:
             row.exit_prices = out.prices
             row.gross_pnl = vehicle.gross_pnl(sig.direction, fill, out.prices, pos.quantity)
-            row.costs = trade_costs(vehicle.instrument_type,
-                                    vehicle.cost_orders(fill, out.prices, pos.quantity),
+            row.costs = trade_costs(vehicle.cost_orders(fill, out.prices, pos.quantity),
                                     cfg.cost_model_enabled)
             row.net_pnl = row.gross_pnl - row.costs.total
             row.worst_open_pnl = pos.worst

@@ -14,7 +14,7 @@ from datetime import date, datetime
 from backtest_bot import data
 from backtest_bot.config import Cell
 from backtest_bot.costs import BUY, SELL
-from backtest_bot.signals import LONG, SHORT, Signal
+from backtest_bot.signals import LONG, SHORT, Signal, initial_stop
 
 
 @dataclass
@@ -29,7 +29,7 @@ class Leg:
 
 @dataclass
 class EntryFill:
-    legs: list[Leg]              # legs[0]: short leg / only leg; legs[1]: hedge leg
+    legs: list[Leg]              # legs[0]: short leg / future / only leg; legs[1]: hedge leg
     expiry: date | None
     margin_per_lot: float
     units_per_lot: int
@@ -111,10 +111,11 @@ class Vehicle:
         return (entry - exit_) * quantity
 
     def cost_orders(self, fill: EntryFill, prices: list[float],
-                    quantity: int) -> list[tuple[float, int, str]]:
-        leg = fill.legs[0]
-        return [(leg.entry_price, quantity, leg.side),
-                (prices[0], quantity, _flip(leg.side))]
+                    quantity: int) -> list[tuple[str, float, int, str]]:
+        """Chargeable orders, in §9 order: (rate_type, price, quantity, side)."""
+        leg, t = fill.legs[0], self.instrument_type
+        return [(t, leg.entry_price, quantity, leg.side),
+                (t, prices[0], quantity, _flip(leg.side))]
 
 
 class OptionsVehicle(Vehicle):
@@ -219,8 +220,8 @@ class OptionsVehicle(Vehicle):
         # Entry: bought leg first; exit: sold leg (bought back) first.
         entry = sorted(fill.legs, key=lambda leg: leg.side != BUY)
         exits = sorted(zip(fill.legs, prices), key=lambda lp: lp[0].side != SELL)
-        return ([(leg.entry_price, quantity, leg.side) for leg in entry]
-                + [(px, quantity, _flip(leg.side)) for leg, px in exits])
+        return ([("options", leg.entry_price, quantity, leg.side) for leg in entry]
+                + [("options", px, quantity, _flip(leg.side)) for leg, px in exits])
 
 
 class FuturesVehicle(Vehicle):
@@ -280,7 +281,111 @@ class SpotVehicle(Vehicle):
         return lambda _t, u: self.gross_pnl(direction, fill, [u], quantity)
 
 
-_VEHICLES = {"options": OptionsVehicle, "futures": FuturesVehicle, "spot": SpotVehicle}
+def nearest_strike(strikes: list[float], target: float, option_type: str) -> float:
+    """The listed strike nearest `target`; a tie goes further out of the money
+    (the lower strike for a put, the higher for a call)."""
+    if option_type == "PUT":
+        return min(strikes, key=lambda s: (abs(s - target), s))
+    return min(strikes, key=lambda s: (abs(s - target), -s))
+
+
+class FuturesHedgedVehicle(Vehicle):
+    """A future plus a bought protective option (spec §7d): LONG buys the future
+    and a put, SHORT sells the future and buys a call. Both on the futures expiry.
+
+    legs[0] is the future, legs[1] the option. The strike comes from spot-derived
+    values only (`hedge_mode`), never from option prices.
+    """
+
+    instrument_type = "futures_hedged"
+
+    def hedge_strike(self, sig: Signal, strikes: list[float], opt: str) -> float | None:
+        p, ref = self.params, sig.entry_ref_price
+        if p.hedge_mode == "strikes":
+            atm = min(strikes, key=lambda s: (abs(s - ref), s))  # tie → lower, as §6
+            i = strikes.index(atm)
+            j = i - p.hedge_otm_strikes if opt == "PUT" else i + p.hedge_otm_strikes
+            return strikes[j] if 0 <= j < len(strikes) else None
+        if p.hedge_mode == "pct":
+            f = p.hedge_otm_pct / 100.0
+            target = ref * (1.0 - f) if opt == "PUT" else ref * (1.0 + f)
+        else:  # "stop"
+            target = initial_stop(sig, p.atr_multiplier)
+        return nearest_strike(strikes, target, opt)
+
+    def resolve_entry(self, sig: Signal) -> EntryFill | None:
+        sym, p = self.inst.symbol, self.params
+        expiry = data.nearest_expiry(self.con, "futures", sym, sig.entry_ts.date(),
+                                     p.days_to_expiry)
+        if expiry is None:
+            return None
+        opt = "PUT" if sig.direction == LONG else "CALL"
+        # The option rides the future's expiry; no chain on that date → skip.
+        anchor = data.option_anchor(self.con, sym, expiry, opt, sig.entry_ts,
+                                    self.lookahead)
+        if anchor is None:
+            return None
+        strikes = data.strikes_at(self.con, sym, expiry, opt, anchor)
+        if not strikes:
+            return None
+        strike = self.hedge_strike(sig, strikes, opt)
+        if strike is None:
+            return None
+        # Fill order: hedge first (at the anchor), then the future.
+        hedge = data.option_price(self.con, sym, expiry, opt, strike, anchor, 0)
+        if hedge is None:
+            return None
+        fut = data.future_price(self.con, sym, expiry, sig.entry_ts, self.lookahead)
+        if fut is None:
+            return None
+        mult = self.inst.contract_multiplier
+        return EntryFill(
+            legs=[Leg(_entry_side(sig.direction), fut.price, None, None, expiry),
+                  Leg(BUY, hedge.price, opt, strike, expiry)],
+            expiry=expiry,
+            margin_per_lot=(self.inst.margin_pct * fut.price + hedge.price) * mult,
+            units_per_lot=mult,
+        )
+
+    def resolve_exit(self, fill, direction, exit_ts, exit_underlying):
+        sym, hedge_leg = self.inst.symbol, fill.legs[1]
+        # Exit order: future first, then the hedge; each with the full window.
+        fut = data.future_price(self.con, sym, fill.expiry, exit_ts, self.lookahead)
+        if fut is None:
+            return ExitMiss([None, None])
+        hedge = data.option_price(self.con, sym, fill.expiry, hedge_leg.option_type,
+                                  hedge_leg.strike, exit_ts, self.lookahead)
+        if hedge is None:
+            return ExitMiss([fut.price, None])
+        return ExitFill([fut.price, hedge.price], max(fut.ts, hedge.ts))
+
+    def marker(self, fill, direction, quantity, entry_ts, until):
+        sym, fut_leg, hedge_leg = self.inst.symbol, fill.legs[0], fill.legs[1]
+        fut = AsOf(*data.future_series(self.con, sym, fill.expiry, entry_ts, until),
+                   fut_leg.entry_price)
+        hedge = AsOf(*data.option_series(self.con, sym, fill.expiry, hedge_leg.option_type,
+                                         hedge_leg.strike, entry_ts, until),
+                     hedge_leg.entry_price)
+        return lambda t, _u: self.gross_pnl(direction, fill, [fut.at(t), hedge.at(t)],
+                                            quantity)
+
+    def gross_pnl(self, direction, fill, prices, quantity):
+        fe, he = fill.legs[0].entry_price, fill.legs[1].entry_price
+        fx, hx = prices
+        fut = (fx - fe) * quantity if direction == LONG else (fe - fx) * quantity
+        return fut + (hx - he) * quantity
+
+    def cost_orders(self, fill, prices, quantity):
+        # Hedge bought, future opened; future closed, hedge sold (§9).
+        fut, hedge = fill.legs
+        return [("options", hedge.entry_price, quantity, BUY),
+                ("futures", fut.entry_price, quantity, fut.side),
+                ("futures", prices[0], quantity, _flip(fut.side)),
+                ("options", prices[1], quantity, SELL)]
+
+
+_VEHICLES = {"options": OptionsVehicle, "futures": FuturesVehicle, "spot": SpotVehicle,
+             "futures_hedged": FuturesHedgedVehicle}
 
 
 def make_vehicle(cell: Cell, con, lookahead: int) -> Vehicle:
