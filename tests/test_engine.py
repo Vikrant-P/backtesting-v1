@@ -680,3 +680,104 @@ def test_check_completions_last_bar_and_last_of_date():
     assert out[3] is None
     assert (out[4].end, out[4].last) == (D(1, 8, 15, 30), True)  # ends at market close
     assert (out[5].end, out[5].last) == (D(1, 9, 9, 30), True)   # no next bar
+
+
+# --- roll after force-close (spec §8) -------------------------------------------------
+
+NEAR = date(2020, 1, 9)
+ROLL = {"days_to_expiry": 2, "roll_on_force_close": True}
+
+
+def roll_world(m: Market, jan8=104.0, jan9=104.0, candles=None, roll_px=205.0) -> str:
+    """LONG entered Jan 7 09:15 in the Jan 9 contract (stop 101 by Jan 7's close);
+    force-closed on Jan 8's last bar at 198, where the Jan 30 contract trades at roll_px."""
+    base_candles(m, candles)
+    for day in WEEKDAYS[2:]:
+        price = {date(2020, 1, 8): jan8, date(2020, 1, 9): jan9}.get(day, 104.0)
+        m.bars(day, price)
+    m.expiry("futures", date(2019, 12, 26)).expiry("futures", NEAR).expiry("futures", EXPIRY)
+    m.future(D(1, 7, 9, 16), 200.0, NEAR).future(D(1, 8, 15, 30), 198.0, NEAR)
+    m.future(D(1, 8, 15, 30), roll_px, EXPIRY)
+    m.future(D(1, 9, 9, 16), 199.0, EXPIRY).future(D(1, 9, 10, 5), 196.0, EXPIRY)
+    return m.close()
+
+
+def test_roll_reenters_the_next_contract_with_the_stop_carried_over(market):
+    db = roll_world(market, jan9=drop_at(D(1, 9, 10, 0), 100.5))
+    old, new = one(run_engine(make_cfg(db, FUT, ROLL))).rows
+    assert (old.exit_ts, old.exit_reason, old.fill.expiry, old.exit_prices) == (
+        D(1, 8, 15, 30), "force_close", NEAR, [198.0])
+    assert old.entry_kind == "signal" and old.final_trailing_stop == 101.0
+    assert (new.direction, new.entry_kind, new.entry_ts, new.entry_price) == (
+        "LONG", "roll", D(1, 8, 15, 30), 104.0)
+    assert new.initial_stop == 101.0 and new.final_trailing_stop == 101.0
+    assert new.fill.expiry == EXPIRY and new.fill.legs[0].entry_price == 205.0
+    assert (new.exit_ts, new.exit_reason, new.exit_prices) == (
+        D(1, 9, 10, 5), "trailing_stop", [196.0])
+    assert new.gross_pnl == (196.0 - 205.0) * 50
+
+
+def test_a_signal_candle_completing_at_the_roll_ratchets_the_rolled_position(market):
+    # Jan 8 13:15 candle: high 120, low 105, TR 15 → completes 15:30, at the roll: stop 105
+    db = roll_world(market, candles={D(1, 8, 13, 15): (106, 120, 105, 106)})
+    old, new = one(run_engine(make_cfg(db, FUT, ROLL))).rows
+    assert old.final_trailing_stop == 101.0
+    assert (new.initial_stop, new.final_trailing_stop) == (101.0, 105.0)
+    # Jan 9 opens at 104, beyond the ratcheted stop
+    assert (new.exit_ts, new.exit_reason, new.exit_prices) == (
+        D(1, 9, 9, 15), "open_gap", [199.0])
+
+
+def test_roll_is_skipped_when_the_price_is_beyond_the_carried_stop(market):
+    db = roll_world(market, jan8=drop_at(D(1, 8, 15, 25), 100.0))
+    rows = one(run_engine(make_cfg(db, FUT, ROLL))).rows
+    assert [(r.exit_reason, r.entry_kind) for r in rows] == [
+        ("force_close", "signal"), ("beyond_stop", "roll")]
+    skip = rows[1]
+    assert (skip.entry_ts, skip.entry_price, skip.initial_stop) == (D(1, 8, 15, 30), 100.0, 101.0)
+    assert skip.fill is None and skip.net_pnl is None
+
+
+def test_roll_is_skipped_on_insufficient_margin(market):
+    db = roll_world(market, roll_px=1000.0)
+    cfg = make_cfg(db, FUT, ROLL, dynamic_position_sizing=True, margin_utilization=0.05)
+    rows = one(run_engine(cfg)).rows
+    assert [(r.exit_reason, r.entry_kind) for r in rows] == [
+        ("force_close", "signal"), ("insufficient_margin", "roll")]
+    assert rows[0].lots == 4                          # 5,000 / (0.12 × 200 × 50)
+    assert rows[1].lots == 0 and rows[1].fill.expiry == EXPIRY
+
+
+def test_without_roll_on_force_close_the_strategy_stays_flat(market):
+    db = roll_world(market, jan9=drop_at(D(1, 9, 10, 0), 100.5))
+    rows = one(run_engine(make_cfg(db, FUT, {"days_to_expiry": 2}))).rows
+    assert [r.exit_reason for r in rows] == ["force_close"]
+
+
+# --- signals from the continuous futures series (spec §3) -----------------------------
+
+def test_continuous_cell_trades_on_the_adjusted_futures_series(market):
+    """No cash rows at all. A = Jan 16 at 100; B = Feb 27 at 130 (gap 30), then 140
+    on Jan 10 and 139 after. The series rolls to B on Jan 8 (16 − 8) with offset −30:
+    flat at 100 through the roll (raw stitching would jump +30 and signal), then 110."""
+    m = market
+    a, b = date(2020, 1, 16), date(2020, 2, 27)
+    m.expiry("futures", a).expiry("futures", b)
+    for day in WEEKDAYS[:9]:
+        m.future_day(day, a, 100.0)
+        m.future_day(day, b, {date(2020, 1, 10): 140.0}.get(
+            day, 139.0 if day > date(2020, 1, 10) else 130.0))
+    db = m.close()
+    cfg = make_cfg(db, FUT, {"signal_source": "continuous_future"},
+                   end_date=date(2020, 1, 14))
+    res = one(run_engine(cfg))
+    assert res.cell.combo_id == "tf4h_sma2_atr1_mult1_dte7_cf8_fcbd1"
+    (r,) = res.rows
+    # cross on Jan 10 09:15 (series 100 → 110, SMA 105); entry at the next candle
+    assert (r.direction, r.entry_ts, r.entry_price) == ("LONG", D(1, 10, 13, 15), 110.0)
+    assert r.initial_stop == 100.0                    # 110 − ATR 10
+    assert r.fill.expiry == b and r.fill.legs[0].entry_price == 140.0
+    # the entry candle ratchets the stop to 110; Jan 13 opens at 109 (raw 139)
+    assert (r.final_trailing_stop, r.exit_ts, r.exit_reason) == (
+        110.0, D(1, 13, 9, 15), "open_gap")
+    assert r.exit_prices == [139.0]

@@ -6,9 +6,9 @@ Warm-up shortfalls are warnings only.
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
-from backtest_bot import data
+from backtest_bot import continuous, data
 from backtest_bot.config import Cell, RunConfig
 
 
@@ -42,8 +42,14 @@ def validate_coverage(con, cfg: RunConfig, cells: list[Cell]) -> None:
     want = f"coverage {start} → {end}"
     problems: list[str] = []
     timeframes_by_inst: dict[tuple, list[str]] = {}
+    roll_days_by_inst: dict[tuple, int] = {}
     for c in cells:
         key = (c.instrument.symbol, c.instrument.instrument_type)
+        if c.params.continuous:
+            # Signals and bars come from the futures table, not cash (spec §3).
+            roll_days_by_inst[key] = max(roll_days_by_inst.get(key, 0),
+                                         c.params.roll_days_before_expiry)
+            continue
         tfs = timeframes_by_inst.setdefault(key, [])
         if c.params.timeframe not in tfs:
             tfs.append(c.params.timeframe)
@@ -53,7 +59,8 @@ def validate_coverage(con, cfg: RunConfig, cells: list[Cell]) -> None:
         sym, itype = inst.symbol, inst.instrument_type
         tag = f"[{sym} {itype}]"
         available = data.timeframes_available(con, sym)
-        for tf in timeframes_by_inst.get((sym, itype), []) + [data.BREACH_TIMEFRAME]:
+        tfs = timeframes_by_inst.get((sym, itype))
+        for tf in (tfs + [data.BREACH_TIMEFRAME]) if tfs else []:
             if (sym, tf) in checked_cash:
                 continue
             checked_cash.add((sym, tf))
@@ -73,18 +80,38 @@ def validate_coverage(con, cfg: RunConfig, cells: list[Cell]) -> None:
             if not _covers(b, start, end):
                 problems.append(
                     f"{tag} {data.EXPIRY_TABLES[kind]}: expected {want}, got {_describe(b)}")
+        roll_days = roll_days_by_inst.get((sym, itype))
+        if roll_days is not None:
+            # The series needs a contract whose roll date is after end_date.
+            lo, hi, n = data.expiry_bounds(con, "futures", sym)
+            need = end + timedelta(days=roll_days)
+            if n and _as_date(hi) <= need:
+                problems.append(
+                    f"{tag} continuous_future: future_expiries must reach past {need} "
+                    f"(end_date + roll_days_before_expiry {roll_days}), last is {_as_date(hi)}")
     if problems:
         raise DataValidationError(problems)
 
 
-def warmup_warnings(con, cfg: RunConfig, cells: list[Cell]) -> list[str]:
-    """One warning per cell whose warm-up history before start_date is short."""
+def warmup_warnings(con, cfg: RunConfig, cells: list[Cell],
+                    series: dict | None = None) -> list[str]:
+    """One warning per cell whose warm-up history before start_date is short.
+    Continuous-series cells count the candles of their built series."""
+    if series is None:
+        series = continuous.load_all(con, cfg, cells)
     warnings = []
-    counts: dict[tuple[str, str], int] = {}
+    counts: dict[tuple, int] = {}
+    start = datetime.combine(cfg.start_date, datetime.min.time())
     for c in cells:
-        key = (c.instrument.symbol, c.params.timeframe)
-        if key not in counts:
-            counts[key] = data.count_before(con, *key, cfg.start_date)
+        skey = continuous.series_key(c)
+        if skey is not None:
+            key = skey
+            if key not in counts:
+                counts[key] = sum(1 for t in series[skey].candles.ts if t < start)
+        else:
+            key = (c.instrument.symbol, c.params.timeframe)
+            if key not in counts:
+                counts[key] = data.count_before(con, *key, cfg.start_date)
         need, have = c.params.warmup_candles, counts[key]
         if have < need:
             warnings.append(

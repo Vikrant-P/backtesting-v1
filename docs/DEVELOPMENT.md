@@ -16,7 +16,8 @@ Dependencies are pinned in `pyproject.toml`: duckdb, pandas, TA-Lib, typer, pyya
 src/backtest_bot/     the package (see ARCHITECTURE.md for each module)
 tests/                pytest suite (see TESTING.md)
 scripts/              compare_with_original.py — the oracle diff
-configs/example.yaml  the spec's example config
+configs/example.yaml  reference: every key, commented (valid, but meant to be read)
+configs/config.yaml   the config you run
 docs/                 spec and guides
 ```
 

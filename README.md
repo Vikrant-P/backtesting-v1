@@ -11,6 +11,7 @@ v1 is a simpler rewrite of the original engine in `../backtesting-sma`. Its trai
 - **One `parameters` grid** that runs every combination of the values listed.
 - **pydantic config validation** that reports every problem at once.
 - **Mark-to-market drawdown**: open positions are valued at every 5m bar close, alongside the closed-trade drawdown.
+- **Continuous futures signals** (futures only): `signal_source: continuous_future` takes signals and the stop from the futures contracts stitched into one adjusted series, like the live bot's `continuous_future`. `roll_on_force_close` re-enters the next contract after a force-close.
 - **Live-bot stop timing**: the stop is tested on `stop_check_timeframe` closes (default `5m`) before same-time ratchets. Session opens are tested (`open_gap`), and breaches on a day's last check candle are deferred to the next open (`breaches_discarded`).
 
 ## Quick start
@@ -21,8 +22,8 @@ Requires Python 3.14 and the TA-Lib C library (`brew install python@3.14 ta-lib`
 /opt/homebrew/opt/python@3.14/bin/python3.14 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 
-.venv/bin/backtest-bot run configs/example.yaml --dry-run   # validate, count cells
-.venv/bin/backtest-bot run configs/example.yaml             # run → output/<run_id>/
+.venv/bin/backtest-bot run configs/config.yaml --dry-run   # validate, count cells
+.venv/bin/backtest-bot run configs/config.yaml             # run → output/<run_id>/
 ```
 
 ## Example config

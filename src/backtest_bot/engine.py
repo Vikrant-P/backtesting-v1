@@ -12,13 +12,15 @@ One chronological pass over the 5m bars. Per bar, in order (spec §4
   3. ratchet the stop with every signal candle that has completed — after the
      check, so a tighter stop applies from the next check candle
   4. on exit, settle the trade (exit fill, P&L, costs, account) and pick the
-     next signal straight away; otherwise mark the open position to market at
-     the bar's close (reporting only — marks never feed a decision)
+     next signal straight away — unless a force-close rolls into the next
+     contract (`roll_on_force_close`, spec §8), which keeps the stop state;
+     otherwise mark the open position to market at the bar's close (reporting
+     only — marks never feed a decision)
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 
 from backtest_bot.account import Account, size_lots
@@ -40,6 +42,10 @@ FORCE_CLOSE = "force_close"
 NO_DATA_ENTRY = "no_data_entry"
 NO_DATA_EXIT = "no_data_exit"
 INSUFFICIENT_MARGIN = "insufficient_margin"
+BEYOND_STOP = "beyond_stop"        # a roll skipped: the price is beyond the carried stop
+
+SIGNAL = "signal"                  # entry_kind: opened by a signal
+ROLL = "roll"                      # entry_kind: opened by roll_on_force_close
 
 
 @dataclass
@@ -64,6 +70,7 @@ class TradeRow:
     total_gap_minutes: int | None = None
     breaches_discarded: int | None = None  # closes beyond the stop on a date's last check candle
     worst_open_pnl: float | None = None   # lowest unrealised gross P&L at a bar close
+    entry_kind: str = SIGNAL
 
     @property
     def filled(self) -> bool:
@@ -102,6 +109,8 @@ class _Position:
     gap_count: int = 0
     gap_minutes: int = 0
     discarded: int = 0
+    rolled_at: datetime | None = None   # a rolled leg: its entry time ...
+    rolled_ref: float | None = None     # ... and the underlying price then
 
 
 def completion_times(candles: Candles, bars: Candles) -> list[datetime | None]:
@@ -229,13 +238,16 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
                reason: str) -> None:
         nonlocal realised
         sig, fill = pos.signal, pos.fill
-        row = TradeRow(sig.direction, sig.entry_ts, sig.entry_ref_price, reason,
+        rolled = pos.rolled_at is not None
+        row = TradeRow(sig.direction, pos.rolled_at if rolled else sig.entry_ts,
+                       pos.rolled_ref if rolled else sig.entry_ref_price, reason,
                        exit_ts=exit_ts, initial_stop=pos.initial_stop,
                        final_trailing_stop=pos.stop, fill=fill, lots=pos.lots,
                        quantity=pos.quantity, margin_required=pos.margin_required,
                        equity_at_entry=pos.equity_at_entry,
                        data_gap_count=pos.gap_count, total_gap_minutes=pos.gap_minutes,
-                       breaches_discarded=pos.discarded)
+                       breaches_discarded=pos.discarded,
+                       entry_kind=ROLL if rolled else SIGNAL)
         out = vehicle.resolve_exit(fill, sig.direction, exit_ts, exit_underlying)
         if not isinstance(out, ExitFill):
             row.exit_reason = NO_DATA_EXIT
@@ -253,6 +265,41 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
             mtm_curve.extend(pos.marks)
             mtm_curve.append((exit_ts, realised))
         rows.append(row)
+        return row
+
+    def try_roll(old: _Position, ts: datetime, price: float) -> _Position | None:
+        """Re-enter the force-closed direction in the next contract (spec §8),
+        carrying the stop state over. None (stay flat) when the roll is skipped."""
+        sig = old.signal
+        d = sig.direction
+        if not (p.enable_long_positions if d == LONG else p.enable_short_positions):
+            return None
+        if breached(d, price, old.stop):
+            rows.append(TradeRow(d, ts, price, BEYOND_STOP, initial_stop=old.stop,
+                                 entry_kind=ROLL))
+            return None
+        fill = vehicle.resolve_entry(replace(sig, entry_ts=ts, entry_ref_price=price))
+        if fill is None:
+            rows.append(TradeRow(d, ts, price, NO_DATA_ENTRY, initial_stop=old.stop,
+                                 entry_kind=ROLL))
+            return None
+        lots = size_lots(dynamic=cfg.dynamic_position_sizing, lot_size=inst.lot_size,
+                         max_lots=inst.max_lots,
+                         margin_utilization=cfg.margin_utilization,
+                         equity=realised, margin_per_lot=fill.margin_per_lot)
+        if lots < 1:
+            rows.append(TradeRow(d, ts, price, INSUFFICIENT_MARGIN, initial_stop=old.stop,
+                                 fill=fill, lots=0, quantity=0, equity_at_entry=realised,
+                                 entry_kind=ROLL))
+            return None
+        fc_day = force_close_day(fill.expiry, p.force_close_before_days_remain_expiry,
+                                 trading_days, ts.date())
+        quantity = lots * fill.units_per_lot
+        until = datetime.combine(fc_day + timedelta(days=1), time.min)
+        marker = vehicle.marker(fill, d, quantity, ts, until)
+        return _Position(sig, fill, lots, quantity, lots * fill.margin_per_lot, realised,
+                         old.stop, old.stop, fc_day, marker, hh=old.hh, ll=old.ll,
+                         rolled_at=ts, rolled_ref=price)
 
     def ratchet(due: list[int]) -> None:
         """Apply completed signal candles to the open position's stop (spec §4)."""
@@ -328,11 +375,18 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
 
         # 3. on exit: settle and look for the next signal straight away
         if exit_ts is not None:
-            settle(pos, exit_ts, exit_px, reason)
-            book.on_exit(direction, exit_ts)
-            pos = None
-            pending = book.next_signal()
-            continue
+            row = settle(pos, exit_ts, exit_px, reason)
+            new = None
+            if (p.roll_on_force_close and row.exit_reason == FORCE_CLOSE
+                    and next_ts is not None):
+                # Rolls only after a filled force-close, and never on the last bar.
+                new = try_roll(pos, close_time, bar_close)
+            if new is None:
+                book.on_exit(direction, exit_ts)
+                pos = None
+                pending = book.next_signal()
+                continue
+            pos = new  # the rolled leg: ratchet and mark it like any open position
 
         # 4. still open: ratchet after the breach test
         ratchet(after)

@@ -21,7 +21,7 @@ TRADE_COLUMNS = (
     + [f"leg{n}_{f}" for n in (1, 2) for f in LEG_FIELDS]
     + ["lots", "quantity", "margin_required", "equity_at_entry", "gross_pnl",
        "brokerage", "stt", "transaction", "sebi", "stamp", "gst", "total_costs",
-       "net_pnl", "worst_open_pnl", "exit_reason", "data_gap_count",
+       "net_pnl", "worst_open_pnl", "exit_reason", "entry_kind", "data_gap_count",
        "total_gap_minutes", "breaches_discarded"]
 )
 
@@ -31,7 +31,8 @@ RUN_CONFIG_COLUMNS = [
     "cell", "symbol", "instrument_type", "combo_id", "timeframe", "sma_period", "atr_period",
     "atr_multiplier", "stop_check_timeframe", "days_to_expiry", "hedge_strikes_away",
     "spread_type", "hedge_mode", "hedge_otm_strikes", "hedge_otm_pct",
-    "force_close_before_days_remain_expiry", "enable_long_sma_filter",
+    "signal_source", "roll_days_before_expiry", "adjustment",
+    "force_close_before_days_remain_expiry", "roll_on_force_close", "enable_long_sma_filter",
     "long_sma_filter_period", "enable_long_positions", "enable_short_positions",
     "starting_capital", "lot_size", "contract_multiplier", "margin_pct", "max_lots",
     "start_date", "end_date", "data_lookahead", "max_data_gap_minutes",
@@ -81,7 +82,8 @@ def trade_record(cell: Cell, r: TradeRow) -> dict:
         "stamp": c.stamp if c else None, "gst": c.gst if c else None,
         "total_costs": c.total if c else None, "net_pnl": r.net_pnl,
         "worst_open_pnl": r.worst_open_pnl,
-        "exit_reason": r.exit_reason, "data_gap_count": r.data_gap_count,
+        "exit_reason": r.exit_reason, "entry_kind": r.entry_kind,
+        "data_gap_count": r.data_gap_count,
         "total_gap_minutes": r.total_gap_minutes,
         "breaches_discarded": r.breaches_discarded,
     })
@@ -135,3 +137,21 @@ def write_cell(root: Path, result: CellResult) -> Path:
 
 def write_summary(root: Path, summaries: list[Summary]) -> None:
     _write(root / "summary.csv", SUMMARY_COLUMNS, [asdict(s) for s in summaries])
+
+
+def write_candles(path: Path, candles) -> None:
+    """A candle series as CSV (the `series` command): ts is the candle start."""
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["ts", "open", "high", "low", "close"])
+        for i, ts in enumerate(candles.ts):
+            w.writerow([ts.isoformat(), fmt(float(candles.open[i])),
+                        fmt(float(candles.high[i])), fmt(float(candles.low[i])),
+                        fmt(float(candles.close[i]))])
+
+
+def write_rolls(path: Path, rolls) -> None:
+    """The continuous series' contract segments and their adjustment."""
+    cols = ["session", "expiry", "old_close", "new_close", "adjustment", "offset",
+            "factor", "late"]
+    _write(path, cols, [asdict(r) for r in rolls])

@@ -10,7 +10,7 @@ All code is in `src/backtest_bot/`, one flat package.
 
 | Module | Job |
 |---|---|
-| `cli.py` | `backtest-bot run CONFIG [--dry-run] [--output-dir DIR]`. Loads the config, validates the data, runs the sweep and writes the output. Exit codes: 0 success, 2 config or data problem, 1 runtime failure |
+| `cli.py` | `backtest-bot run CONFIG [--dry-run] [--output-dir DIR]`; `backtest-bot series CONFIG [--out DIR]` exports the continuous futures series. Loads the config, validates the data, runs the sweep and writes the output. Exit codes: 0 success, 2 config or data problem, 1 runtime failure |
 | `config.py` | Strict YAML loading (duplicate keys rejected), pydantic models, grid expansion into `Cell`s, `combo_id` |
 | `data.py` | Every SQL query. Read-only connection, candle loading, expiry selection, `data_lookahead` price lookups, option anchor and strikes, per-contract minute series for marks |
 | `validation.py` | Startup coverage checks for every instrument and timeframe, collected into one error. Warm-up shortage warnings |
@@ -20,6 +20,7 @@ All code is in `src/backtest_bot/`, one flat package.
 | `account.py` | `Account` (equity from realised P&L, with the look-ahead guard) and `size_lots` |
 | `costs.py` | Zerodha charges, per order, with the exact rounding rules. Each order names its rate table, so a futures_hedged trade charges each leg at its own market's rates |
 | `engine.py` | `run_cell`: the chronological loop for one sweep cell |
+| `continuous.py` | The continuous futures series (`signal_source: continuous_future`): mapped contract per session, roll gaps, `add`/`ratio` adjustment from the anchor contract, and candles built in memory from minute-end closes on the stop-check grid |
 | `metrics.py` | Equity curve, drawdowns (closed-trade and mark-to-market) and the summary row |
 | `report.py` | CSV rendering and writing |
 | `sweep.py` | Loads shared data and runs the cells, in parallel threads when `workers > 1` |
@@ -31,6 +32,8 @@ graph LR
     YAML[config.yaml] --> CFG[config.py<br/>RunConfig + cells]
     CFG --> VAL[validation.py]
     DB[(DuckDB<br/>read-only)] --> VAL
+    DB --> CONT[continuous.py<br/>futures series per<br/>symbol+tf+roll+adj]
+    CONT --> SWEEP
     DB --> SWEEP[sweep.py<br/>candles per symbol+tf,<br/>5m bars per symbol]
     CFG --> SWEEP
     SWEEP --> ENGINE[engine.run_cell<br/>per cell]
@@ -50,7 +53,7 @@ graph LR
 1. **Open.** If a signal is pending and its entry candle has started, resolve the entry fill and size the position. If the fill can't be resolved, or sizing gives zero lots, record a skip and pick the next signal.
 2. **Check.** With a position open: force-close on the last bar of the force-close day; else, on the date's first bar, the session open against the stop (`open_gap`); then, if this bar completes a check candle, that candle's close against the stop. A breach on the date's last check candle is only counted (`breaches_discarded`).
 3. **Ratchet.** Apply every signal candle that has completed by this bar's close: update the highest high or lowest low and tighten the stop. This happens **after** the breach test, so the tighter stop applies from the next check candle. Candles that completed earlier, which happens only after a data hole, are applied before the checks they precede in time.
-4. **Settle.** On an exit, resolve the exit fill, compute P&L and costs, record the result on the account and pick the next signal straight away.
+4. **Settle.** On an exit, resolve the exit fill, compute P&L and costs, record the result on the account and pick the next signal straight away. With `roll_on_force_close`, a filled force-close instead opens the same direction in the next contract (`try_roll`) with the stop, highest high and lowest low carried over, then carries on to the ratchet and the mark like any open position.
 5. **Mark.** With no exit on this bar, value the open position at the bar's close: realised equity plus unrealised gross P&L. Options and futures load each held contract's minute closes once, when the position opens. Marks are buffered on the position and added to `CellResult.mtm_curve` only if the trade settles with P&L. Nothing reads them back during the loop.
 
 Trades settle inside the loop, so the account always knows its realised equity at the next entry. That is what dynamic sizing needs.
@@ -69,4 +72,4 @@ Trades settle inside the loop, so the account always knows its realised equity a
 
 ## Parallelism
 
-`sweep.py` loads signal candles once per (symbol, timeframe), using the largest warm-up in that group, then trims them per cell with `data.slice_warmup`. It loads 5m bars once per symbol. With `workers > 1` the cells run on a thread pool. Each thread gets its own DuckDB cursor, and results come back in cell order, so the output is byte-identical for any worker count.
+`sweep.py` loads signal candles once per (symbol, timeframe), using the largest warm-up in that group, then trims them per cell with `data.slice_warmup`. It loads 5m bars once per symbol. Continuous-series cells take both from `continuous.load_all`, built once per (symbol, timeframe, roll days, adjustment) before the sweep. With `workers > 1` the cells run on a thread pool. Each thread gets its own DuckDB cursor, and results come back in cell order, so the output is byte-identical for any worker count.

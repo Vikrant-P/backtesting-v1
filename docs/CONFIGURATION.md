@@ -60,6 +60,10 @@ Each key takes one value or a list. The engine runs every combination.
 | `hedge_mode` | futures_hedged | when a futures_hedged instrument is configured: `strikes`, `pct` or `stop` |
 | `hedge_otm_strikes` | futures_hedged, mode `strikes` | when `hedge_mode` includes `strikes` |
 | `hedge_otm_pct` | futures_hedged, mode `pct` | when `hedge_mode` includes `pct` |
+| `signal_source` | futures | no (`index`): `index` = signals and stop from the NIFTY index candles; `continuous_future` = from one series stitched from the futures contracts (built in memory from 1-minute closes, spec §3) |
+| `roll_days_before_expiry` | futures, `continuous_future` only | no (`8`): the series moves to the next contract at the first session on or after expiry − this many calendar days |
+| `adjustment` | futures, `continuous_future` only | no (`add`): `add` shifts each contract by the roll gap (keeps points, so ATR), `ratio` scales it (keeps %) |
+| `roll_on_force_close` | futures | no (`false`): after a force-close, re-enter the same direction in the next contract, carrying the stop over (spec §8). Needs `force_close_before_days_remain_expiry` < `days_to_expiry` |
 | `enable_long_sma_filter` | all | no (`false`) |
 | `long_sma_filter_period` | all, filter on only | no (`50`) |
 | `enable_long_positions` | all | no (`true`) |
@@ -72,6 +76,8 @@ Each key takes one value or a list. The engine runs every combination.
   - `stop`: the listed strike nearest the initial trailing stop
 
   Each mode keeps only its own value key, so `hedge_mode: [strikes, pct, stop]` × `hedge_otm_strikes: [2, 4]` × `hedge_otm_pct: [1, 2]` gives 5 variants, not 12.
+- `roll_days_before_expiry` and `adjustment` are dropped where `signal_source` is `index`.
+- `backtest-bot series CONFIG --out DIR` writes every continuous series of the config (signal candles, 5m bars, roll table) to CSV, e.g. to compare with TradingView `NIFTY1!` with back-adjustment on.
 - `long_sma_filter_period` is dropped where the filter is off. `enable_long_sma_filter: [false, true]` with `long_sma_filter_period: [50, 200]` gives 3 runs, not 4.
 - A combination with both `enable_long_positions` and `enable_short_positions` false is dropped, since it could never trade. `[true, false]` on both gives 3 runs: both directions, long only, short only.
 - Lists must be non-empty with no duplicates (`3` and `3.0` count as duplicates).

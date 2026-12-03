@@ -29,6 +29,7 @@ TIMEFRAMES = ("1h", "2h", "4h", "1d")
 BASE_BAR_MINUTES = 5           # the 5m cash bars every price check runs on
 SESSION_MINUTES = 375          # NSE regular session, 09:15–15:30 (one 1d candle)
 DEFAULT_STOP_CHECK = "5m"
+DEFAULT_ROLL_DAYS = 8          # continuous futures: calendar days before expiry (bot DATA-10)
 _CHECK_TF = re.compile(r"([1-9][0-9]*)(m|h)")
 
 
@@ -234,6 +235,10 @@ class Parameters(BaseModel):
     hedge_mode: _grid(Literal["strikes", "pct", "stop"]) | None = None
     hedge_otm_strikes: _grid(PosInt) | None = None
     hedge_otm_pct: _grid(PosFloat) | None = None
+    signal_source: _grid(Literal["index", "continuous_future"]) = "index"
+    roll_days_before_expiry: _grid(PosInt) = DEFAULT_ROLL_DAYS
+    adjustment: _grid(Literal["add", "ratio"]) = "add"
+    roll_on_force_close: _grid(bool) = False
     enable_long_sma_filter: _grid(bool) = False
     long_sma_filter_period: _grid(PosInt) = 50
     enable_long_positions: _grid(bool) = True
@@ -328,6 +333,16 @@ class RunConfig(BaseModel):
                     problems.append(
                         "parameters.hedge_otm_pct is required when hedge_mode "
                         "includes pct")
+        if "futures" in types and True in p.values("roll_on_force_close"):
+            # The roll must land in a later contract (bot: fc < days_to_expiry).
+            bad = sorted({(d, f) for d in p.values("days_to_expiry")
+                          for f in p.values("force_close_before_days_remain_expiry")
+                          if d is not None and f is not None and f >= d})
+            for d, f in bad:
+                problems.append(
+                    f"parameters: roll_on_force_close needs "
+                    f"force_close_before_days_remain_expiry < days_to_expiry, got {f} "
+                    f">= {d}")
         seen = set()
         for i in self.instrument_list:
             k = (i.symbol, i.instrument_type)
@@ -349,18 +364,22 @@ class RunConfig(BaseModel):
 _GRID_KEYS = ("timeframe", "sma_period", "atr_period", "atr_multiplier",
               "stop_check_timeframe", "days_to_expiry", "hedge_strikes_away",
               "spread_type", "hedge_mode", "hedge_otm_strikes", "hedge_otm_pct",
-              "force_close_before_days_remain_expiry",
+              "signal_source", "roll_days_before_expiry", "adjustment",
+              "force_close_before_days_remain_expiry", "roll_on_force_close",
               "enable_long_sma_filter", "long_sma_filter_period",
               "enable_long_positions", "enable_short_positions")
 
 _FUTURES_HEDGE_KEYS = {"hedge_mode", "hedge_otm_strikes", "hedge_otm_pct"}
+_FUTURES_ONLY_KEYS = {"signal_source", "roll_days_before_expiry", "adjustment",
+                      "roll_on_force_close"}
 _APPLIES = {
-    "options": set(_GRID_KEYS) - _FUTURES_HEDGE_KEYS,
+    "options": set(_GRID_KEYS) - _FUTURES_HEDGE_KEYS - _FUTURES_ONLY_KEYS,
     "futures": set(_GRID_KEYS) - _FUTURES_HEDGE_KEYS - {"hedge_strikes_away", "spread_type"},
-    "spot": set(_GRID_KEYS) - _FUTURES_HEDGE_KEYS - {
+    "spot": set(_GRID_KEYS) - _FUTURES_HEDGE_KEYS - _FUTURES_ONLY_KEYS - {
         "days_to_expiry", "hedge_strikes_away", "spread_type",
         "force_close_before_days_remain_expiry"},
-    "futures_hedged": set(_GRID_KEYS) - {"hedge_strikes_away", "spread_type"},
+    "futures_hedged": (set(_GRID_KEYS) - _FUTURES_ONLY_KEYS
+                       - {"hedge_strikes_away", "spread_type"}),
 }
 
 
@@ -393,6 +412,14 @@ class Params:
     hedge_mode: str | None = None                    # futures_hedged only (§7d)
     hedge_otm_strikes: int | None = None             # hedge_mode strikes only
     hedge_otm_pct: float | None = None               # hedge_mode pct only
+    signal_source: str | None = None                 # futures: index or continuous_future
+    roll_days_before_expiry: int | None = None       # continuous_future only (§3)
+    adjustment: str | None = None                    # continuous_future only: add or ratio
+    roll_on_force_close: bool | None = None          # futures only (§8)
+
+    @property
+    def continuous(self) -> bool:
+        return self.signal_source == "continuous_future"
 
     @property
     def warmup_candles(self) -> int:
@@ -409,6 +436,10 @@ class Params:
             parts.append(f"chk{self.stop_check_timeframe}")
         if self.days_to_expiry is not None:
             parts.append(f"dte{self.days_to_expiry}")
+        if self.continuous:
+            parts.append(f"cf{self.roll_days_before_expiry}")
+            if self.adjustment == "ratio":
+                parts.append("ratio")
         if self.hedge_strikes_away is not None:
             parts.append(f"hedge{self.hedge_strikes_away}")
         if self.spread_type == "debit":
@@ -423,6 +454,8 @@ class Params:
             parts.append("fhstop")
         if self.force_close_before_days_remain_expiry is not None:
             parts.append(f"fcbd{self.force_close_before_days_remain_expiry}")
+        if self.roll_on_force_close:
+            parts.append("rollfc")
         if self.enable_long_sma_filter:
             parts.append(f"lsma{self.long_sma_filter_period}")
         if not self.enable_short_positions:
@@ -472,6 +505,10 @@ def expand_grid(cfg: RunConfig) -> list[Cell]:
                 continue  # both directions off: could never trade
             if not kv["enable_long_sma_filter"]:
                 kv["long_sma_filter_period"] = None
+            if kv.get("signal_source") == "index":
+                # Roll settings only shape the continuous series.
+                kv["roll_days_before_expiry"] = None
+                kv["adjustment"] = None
             if kv.get("spread_type") == "long_option":
                 # One bought ATM option: no OTM leg, so the hedge distance
                 # collapses and identical cells dedupe.

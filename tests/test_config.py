@@ -380,3 +380,57 @@ def test_long_option_is_ignored_by_other_types():
     cells = _cells([FUTURES, SPOT], spread_type=["credit", "long_option"])
     assert len(cells) == 2
     assert all(c.params.spread_type is None for c in cells)
+
+
+# --- continuous futures series and roll after force-close (spec §3, §8) -------------
+
+def test_continuous_keys_default_to_index_and_add_nothing_to_combo_id():
+    (cell,) = _cells([FUTURES])
+    p = cell.params
+    assert (p.signal_source, p.roll_days_before_expiry, p.adjustment,
+            p.roll_on_force_close) == ("index", None, None, False)
+    assert cell.combo_id == "tf4h_sma2_atr1_mult1_dte7_fcbd1"
+
+
+def test_continuous_combo_ids():
+    cells = _cells([FUTURES], signal_source=["index", "continuous_future"],
+                   roll_days_before_expiry=[5, 8], adjustment=["add", "ratio"],
+                   days_to_expiry=9, roll_on_force_close=[False, True])
+    ids = [c.combo_id for c in cells]
+    # index drops the roll settings: 1 index + 2 × 2 continuous, each × 2 roll flags
+    assert len(ids) == 10
+    assert "tf4h_sma2_atr1_mult1_dte9_fcbd1" in ids
+    assert "tf4h_sma2_atr1_mult1_dte9_fcbd1_rollfc" in ids
+    assert "tf4h_sma2_atr1_mult1_dte9_cf5_fcbd1" in ids
+    assert "tf4h_sma2_atr1_mult1_dte9_cf8_ratio_fcbd1_rollfc" in ids
+
+
+def test_continuous_keys_apply_to_futures_only():
+    cells = _cells([OPTIONS, SPOT, FUTURES], signal_source=["index", "continuous_future"],
+                   roll_on_force_close=[False, True], days_to_expiry=9)
+    by_type = {}
+    for c in cells:
+        by_type.setdefault(c.instrument.instrument_type, []).append(c.params)
+    assert len(by_type["options"]) == 1 and len(by_type["spot"]) == 1
+    assert len(by_type["futures"]) == 4
+    assert by_type["options"][0].signal_source is None
+    assert by_type["spot"][0].roll_on_force_close is None
+
+
+def test_roll_on_force_close_needs_force_close_before_days_to_expiry():
+    found = problems(make_cfg(instrument=FUTURES, parameters={
+        "roll_on_force_close": [False, True], "days_to_expiry": [1, 7],
+        "force_close_before_days_remain_expiry": 1}))
+    assert any("force_close_before_days_remain_expiry < days_to_expiry, got 1 >= 1" in p
+               for p in found)
+    # without roll_on_force_close the same expiry settings are fine
+    parse_config(make_cfg(instrument=FUTURES, parameters={
+        "days_to_expiry": [1, 7], "force_close_before_days_remain_expiry": 1}))
+
+
+def test_bad_continuous_values_are_rejected():
+    found = problems(make_cfg(instrument=FUTURES, parameters={
+        "signal_source": "futures", "adjustment": "mult", "roll_days_before_expiry": 0}))
+    text = " ".join(found)
+    assert "signal_source" in text and "adjustment" in text
+    assert "roll_days_before_expiry" in text

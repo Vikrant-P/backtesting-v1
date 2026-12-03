@@ -78,6 +78,18 @@ class Market:
                          [self.symbol, ts, expiry, close])
         return self
 
+    def future_day(self, day: date, expiry: date, price) -> "Market":
+        """A full session of futures minute rows, stamped 09:16 … 15:30 (minute ends).
+        `price` is a number or f(ts) -> close."""
+        start = datetime.combine(day, time(9, 16))
+        ts = [start + timedelta(minutes=k) for k in range(375)]
+        px = [price if isinstance(price, (int, float)) else price(t) for t in ts]
+        import pandas as pd
+        df = pd.DataFrame({"symbol": self.symbol, "ts": ts, "expiry": expiry,
+                           "close": px, "implied_future": None})
+        self.con.execute("INSERT INTO futures SELECT * FROM df")
+        return self
+
     def option(self, ts: datetime, expiry: date, option_type: str, strike: float,
                close: float | None) -> "Market":
         self.con.execute('INSERT INTO options VALUES (?, ?, ?, ?, ?, ?, 0)',

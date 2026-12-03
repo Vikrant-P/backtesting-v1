@@ -248,3 +248,54 @@ def future_series(con, symbol: str, expiry: date, lo: datetime,
         'SELECT ts, "close" FROM futures WHERE symbol = ? AND expiry = ? '
         'AND ts >= ? AND ts < ? AND "close" IS NOT NULL ORDER BY ts',
         [symbol, expiry, lo, hi])
+
+
+# --- continuous futures series (spec §3 "Signal source") ---------------------------
+
+def future_expiry_list(con, symbol: str) -> list[date]:
+    """Every listed futures expiry, ascending."""
+    rows = con.execute('SELECT DISTINCT expiry FROM future_expiries WHERE symbol = ? '
+                       'AND expiry IS NOT NULL ORDER BY expiry', [symbol]).fetchall()
+    return [r[0] for r in rows]
+
+
+def future_session_floor(con, symbol: str, before: date, sessions: int) -> date | None:
+    """The earliest of the last `sessions` futures dates strictly before `before`
+    (the first futures date when fewer exist); None when there is none."""
+    row = con.execute(
+        'SELECT min(d) FROM (SELECT DISTINCT CAST(ts AS DATE) AS d FROM futures '
+        'WHERE symbol = ? AND ts < ? ORDER BY d DESC LIMIT ?)',
+        [symbol, _day_start(before), sessions]).fetchone()
+    return row[0] if row is not None else None
+
+
+def future_sessions(con, symbol: str, lo: date, hi: date) -> list[date]:
+    """Dates lo..hi inclusive with any futures row for the symbol, ascending.
+
+    `ts` is the minute's end, so a session's rows run 09:16–15:30 on its own date."""
+    rows = con.execute(
+        'SELECT DISTINCT CAST(ts AS DATE) AS d FROM futures WHERE symbol = ? '
+        'AND ts >= ? AND ts < ? ORDER BY d',
+        [symbol, _day_start(lo), _end_exclusive(hi)]).fetchall()
+    return [r[0] for r in rows]
+
+
+def future_last_close(con, symbol: str, expiry: date, at_or_before: datetime) -> Price | None:
+    """The last non-NULL close of one contract at or before a time."""
+    return _first_row(
+        con,
+        'SELECT ts, "close" FROM futures WHERE symbol = ? AND expiry = ? AND ts <= ? '
+        'AND "close" IS NOT NULL ORDER BY ts DESC LIMIT 1',
+        [symbol, expiry, at_or_before])
+
+
+def future_minutes(con, symbol: str, expiry: date, lo: date,
+                   hi: date) -> tuple[np.ndarray, np.ndarray]:
+    """Non-NULL minute rows of one contract on dates lo..hi inclusive: (ts as
+    datetime64[ns] minute ends, close), in ts order."""
+    df = con.execute(
+        'SELECT ts, "close" FROM futures WHERE symbol = ? AND expiry = ? AND ts >= ? '
+        'AND ts < ? AND "close" IS NOT NULL ORDER BY ts',
+        [symbol, expiry, _day_start(lo), _end_exclusive(hi)]).df()
+    return (df["ts"].to_numpy(dtype="datetime64[ns]"),
+            df["close"].to_numpy(dtype=float))

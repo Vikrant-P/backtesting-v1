@@ -118,6 +118,8 @@ CREATE TABLE futures (
 
 A contract is identified by `(symbol, expiry)`.
 
+A row's `ts` is the **end** of its minute: the `09:16` row is the close of the 09:15–09:16 minute, and a session runs `09:16`–`15:30`. A fill at a decision time `t` therefore uses the row stamped `t`, the price at that moment. The continuous series (§3 "Signal source") shifts each row back one minute so that bars are stamped by their start, like `cash`.
+
 Sample rows:
 
 ```
@@ -167,7 +169,7 @@ All `ts` values are treated as **naive IST**. No timezone conversion is performe
 
 Before any run starts, validate for every configured instrument and every `timeframe` in the parameter grid (§10):
 
-- rows exist in `cash` at that signal timeframe **and** at `5m`, covering `start_date`–`end_date`
+- rows exist in `cash` at that signal timeframe **and** at `5m`, covering `start_date`–`end_date`. Futures cells with `signal_source: continuous_future` read no `cash` rows, so this check is skipped for them. Their series needs `future_expiries` to reach past `end_date + roll_days_before_expiry`
 - for `options`/`futures` instruments (per `instrument_type`): rows exist in the derivative table covering the same range, and the relevant expiry table has entries covering the range. `futures_hedged` instruments check **both** derivative tables and **both** expiry tables (§7d). **Spot instruments check `cash` only** — no derivative-table or expiry-table validation applies
 - every signal timeframe is ≥ 1h
 - every `stop_check_timeframe` fits every signal timeframe in the grid (§4). This is checked with the config, before the database is opened
@@ -209,8 +211,39 @@ Lookup details:
 
 - The signal timeframe is a **parameter-grid key** (`timeframe`, §10), so one config can test several timeframes per instrument (e.g. `[1h, 4h]`).
 - **Hard validation:** must be **1 hour or above** (`1h`, `2h`, `4h`, `1d`); the run aborts at startup otherwise.
-- Read from `cash` at that `timeframe`, filtered by `symbol`.
+- Read from `cash` at that `timeframe`, filtered by `symbol`, unless the cell uses the continuous futures series (below).
 - Historical candles in `cash` are complete by construction, so there is no in-progress candle to drop (unlike a live feed).
+
+### Signal source — `signal_source` (futures only)
+
+`signal_source` is a grid key for `futures` instruments (§10). It decides which price series drives the signals, the ATR stop, the stop checks and the session-open check:
+
+- **`index`** (default): the `cash` candles and 5m bars, as everywhere else in this spec.
+- **`continuous_future`**: one series stitched from the futures contracts. It follows the live bot's continuous futures series (trading-bot-v4 DATA-10, decision D24). It is built in memory when the run starts and never written to the database.
+
+Fills, P&L, margin and mark-to-market are unchanged: they always use the traded contract's raw prices (§7).
+
+**Mapped contract.** On each session date `d`, the series uses the nearest expiry in `future_expiries` whose roll date, `expiry − roll_days_before_expiry` calendar days, is after `d`. The series therefore moves to the next contract at the first session on or after the roll date. It changes only between sessions, so every candle comes from one contract. The traded contract is chosen separately (§7, `days_to_expiry`) and can be a different expiry.
+
+**Roll gap.** At each session where the mapped contract changes, `old_close` and `new_close` are the closes of the old and new contracts at the last row of the previous session. If either contract has no row in that session, its last row at or before that minute is used. Such a roll is reported as late.
+
+**Adjustment** (`adjustment`, default `add`):
+
+- `add`: each contract's prices are shifted by a constant offset. At a roll, the new contract's offset is `old series price − new_close`, so the series continues from the old contract's last price.
+- `ratio`: each contract's prices are scaled by a constant factor. At a roll, the new factor is `old series price ÷ new_close`.
+
+**Anchor.** The contract mapped on `start_date` has offset 0 (factor 1): its series prices are its raw prices. Warm-up history before it is back-adjusted, and later contracts are forward-adjusted. A different anchor shifts (`add`) or scales (`ratio`) the whole series by a constant. That changes no SMA cross, no breach test and no exit, only the price levels reported in `trades.csv`. Raw stitching is never used: the roll gap (often over 100 points on NIFTY) would fake crosses, ATR spikes and stop exits.
+
+**Candles.** The `futures` table holds only 1-minute closes, so every minute becomes a bar with open = high = low = close.
+
+- Each row is shifted back one minute, so bars are stamped by their start (§2).
+- Candles follow the same grid as the stop-check candles (§4) and the live bot's candle builder (trading-bot-v4 CANDLE-2): boundaries at `09:15 + k × interval`, `15:30` and midnight. A `1h` series has candles at 09:15, 10:15, …, 15:15–15:30; a `4h` series has 09:15–13:15 and 13:15–15:30; `1d` is the whole session.
+- Each candle has open = the first minute's close, high/low = the highest/lowest minute close, close = the last minute's close. A date with no futures rows has no candles.
+- The 5m bars used by the stop checks are built the same way, with a 5-minute interval.
+
+Because there are no true highs and lows, candle ranges and ATR are slightly smaller than the live bot's, which builds candles from real 1-minute OHLC bars. Stops are therefore slightly tighter.
+
+**Warm-up** comes from the series itself, back-adjusted (§11). Futures data starts in February 2019.
 
 ### Trigger lines
 
@@ -271,7 +304,7 @@ The entry candle **is** included later, once it has closed, in `highest_high_sin
 
 ### Entry reference price
 
-`entry_price` for all stop mathematics is the **underlying's** entry-candle open (142 in the example above) — never an option or futures fill price. Option/futures prices are recorded for P&L only.
+`entry_price` for all stop mathematics is the **underlying's** entry-candle open (142 in the example above) — never an option or futures fill price. Option/futures prices are recorded for P&L only. With `signal_source: continuous_future`, the "underlying" is the continuous series, so `entry_price` and every stop level are series prices.
 
 ### Options/futures price at entry
 
@@ -473,6 +506,8 @@ net_pnl   = gross_pnl − total_costs   (§9)
 - `quantity = lots × contract_multiplier`, with `lots` from position sizing (§7c), as for options.
 - `gross_pnl = (exit_price - entry_price) × quantity` for longs; inverted for shorts.
 - Same trailing-stop exit logic as options (§4).
+- Signals and the stop come from the index (`cash`) or, with `signal_source: continuous_future`, from the continuous futures series (§3). Fills always use the traded contract's raw `close`.
+- With `roll_on_force_close: true`, a force-closed position re-enters in the next contract (§8).
 
 ---
 
@@ -610,6 +645,26 @@ Charges are those of each leg's own market (§9). Trade legs: `leg1_*` is the fu
 - **Force-close day:** start from `expiry − force_close_before_days_remain_expiry` and step back one day at a time while that date has no 5m data, but never before the entry date. A force-close day on a holiday therefore moves earlier.
 - **End of data:** if the force-close day is after the last date in the data, the step-back lands on the final trading day, so an options/futures position still open at the end is force-closed on the final bar with reason `force_close`. Spot has no expiry: a spot position still open at the end gets no trade row and is counted in the summary's `open_at_end`.
 
+### Roll after force-close — `roll_on_force_close` (futures only)
+
+`roll_on_force_close` is a grid key for `futures` (default `false`). It follows the live bot's FC-3.
+
+- **`false`**: after a force-close the strategy is flat until a fresh signal (§3).
+- **`true`**: straight after the force-close, a new position is opened in the **same direction** in the next contract, at the same moment: the force-close bar's close.
+  - The contract is chosen as for any entry (§7): the nearest expiry at least `days_to_expiry` calendar days after the force-close date. That is always a later contract, because `force_close_before_days_remain_expiry` must be less than `days_to_expiry` (§10).
+  - The fill is that contract's `close` at the force-close timestamp, subject to `data_lookahead`.
+  - Lots are sized again from the equity after the force-close (§7c).
+  - The trailing stop's state carries over unchanged: the stop, the highest high / lowest low since entry and the initial stop. There is no entry-signal check. Signal candles completing at the force-close bar still ratchet the rolled position.
+  - The rolled position is a new trade row with `entry_kind = roll`. Its `entry_ts` is the force-close timestamp, its `entry_price` the underlying's close of that bar, and its `initial_stop` the carried stop.
+  - It exits like any position: by the stop, by its own force-close (which can roll again) or at the end of data.
+  - Re-entry rules (§3) apply only when the position finally exits, not at the roll.
+- **The roll is skipped**, and the strategy is flat as with `false`, when any of these holds:
+  - The position's direction is switched off (`enable_long_positions` / `enable_short_positions`).
+  - The underlying's close at the force-close is beyond the carried stop. This is the live bot's beyond-stop check: a skipped trade row with reason `beyond_stop`.
+  - The new contract's price can't be resolved: a skipped row with reason `no_data_entry`.
+  - Dynamic sizing finds less than one lot: a skipped row with reason `insufficient_margin`.
+- **Differences from the live bot:** the bot force-closes at 15:10 and the backtester at the last bar's close (about 15:30), so the roll fills at that later minute. The bot also re-checks the new legs' liquidity, which the backtester can't model.
+
 ---
 
 ## 9. Cost Model
@@ -661,6 +716,10 @@ parameters:
   hedge_otm_strikes: [2, 4]
   hedge_otm_pct: 1.5
   force_close_before_days_remain_expiry: 1
+  signal_source: [index, continuous_future]
+  roll_days_before_expiry: 8
+  adjustment: add
+  roll_on_force_close: [false, true]
   enable_long_sma_filter: [false, true]
   long_sma_filter_period: [50, 200]
   enable_short_positions: [true, false]
@@ -682,6 +741,10 @@ parameters:
 | `hedge_mode` | futures_hedged | when any futures_hedged instrument is configured: `strikes`, `pct` or `stop` (§7d) |
 | `hedge_otm_strikes` | futures_hedged, mode `strikes` only | when `hedge_mode` includes `strikes` |
 | `hedge_otm_pct` | futures_hedged, mode `pct` only | when `hedge_mode` includes `pct` |
+| `signal_source` | futures | no, default `index`: `index` or `continuous_future` (§3) |
+| `roll_days_before_expiry` | futures, `continuous_future` only | no, default `8` calendar days (§3) |
+| `adjustment` | futures, `continuous_future` only | no, default `add`: `add` or `ratio` (§3) |
+| `roll_on_force_close` | futures | no, default `false` (§8). Every combination with `true` needs `force_close_before_days_remain_expiry` < `days_to_expiry` |
 | `enable_long_sma_filter` | all | no, default `false` (§3) |
 | `long_sma_filter_period` | all, only when the filter is on | no, default `50` (§3) |
 | `enable_long_positions` | all | no, default `true` (§3) |
@@ -692,6 +755,7 @@ parameters:
 - The grid expands **per instrument**, using only the keys that apply to it. Keys that don't apply are dropped and identical combinations collapse into one run, so `hedge_strikes_away: [2, 4]` doesn't run every futures or spot test twice.
 - `long_sma_filter_period` is dropped where the filter is off: `enable_long_sma_filter: [false, true]` × `long_sma_filter_period: [50, 200]` gives 3 runs (off, on-50, on-200), not 4.
 - Each `hedge_mode` keeps only its own value key: `hedge_otm_strikes` only for `strikes`, `hedge_otm_pct` only for `pct`, neither for `stop`. `hedge_mode: [strikes, pct, stop]` × `hedge_otm_strikes: [2, 4]` × `hedge_otm_pct: [1, 2]` gives 2 + 2 + 1 = 5 hedge variants, not 12.
+- `roll_days_before_expiry` and `adjustment` are dropped where `signal_source` is `index`: `signal_source: [index, continuous_future]` × `roll_days_before_expiry: [5, 8]` gives 3 runs, not 4.
 - A combination with both `enable_long_positions` and `enable_short_positions` false could never trade, so it is dropped. `enable_long_positions: [true, false]` × `enable_short_positions: [true, false]` gives 3 runs (both, long only, short only). A grid where every combination has both directions off is rejected.
 - List values must be non-empty and contain no duplicates.
 - Every (instrument × combination) pair is one **sweep cell**, run independently with its own equity — no shared capital, no cross-instrument interaction.
@@ -703,7 +767,7 @@ parameters:
 Deterministic, built from the cell's applicable keys in a fixed order:
 
 - options: `tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1`; with `spread_type: debit`, `_debit` after `hedge`: `tf4h_sma7_atr24_mult3_dte14_hedge4_debit_fcbd1`. `credit` adds nothing, so existing `combo_id`s are unchanged. With `spread_type: long_option`, `hedge_strikes_away` does not apply, so `hedge…` is dropped and `_longopt` takes its place: `tf4h_sma7_atr24_mult3_dte14_longopt_fcbd1`. A list of `hedge_strikes_away` values therefore gives one `long_option` cell, not one per value.
-- futures: `tf4h_sma7_atr24_mult3_dte14_fcbd1`
+- futures: `tf4h_sma7_atr24_mult3_dte14_fcbd1`. With `signal_source: continuous_future`, `_cf<roll_days_before_expiry>` after `dte`, plus `_ratio` for `adjustment: ratio`: `tf4h_sma7_atr24_mult3_dte14_cf8_fcbd1`, `…_dte14_cf8_ratio_fcbd1`. With `roll_on_force_close: true`, `_rollfc` after `fcbd`: `…_dte14_cf8_fcbd1_rollfc`. The defaults add nothing, so existing `combo_id`s are unchanged.
 - spot: `tf4h_sma7_atr24_mult3`
 - futures_hedged: `tf4h_sma7_atr24_mult3_dte14_fhs4_fcbd1` (`hedge_mode: strikes`, `hedge_otm_strikes: 4`), `…_dte14_fhp1.5_fcbd1` (`pct`, 1.5), `…_dte14_fhstop_fcbd1` (`stop`)
 - `stop_check_timeframe` other than `5m`: `_chk<tf>` after `mult`, e.g. `tf1h_sma7_atr24_mult3_chk15m_dte14_hedge4_fcbd1`. The default adds nothing, so existing `combo_id`s are unchanged. Spellings are normalised (`60m` → `1h`), so `[60m, 1h]` is one run.
@@ -737,7 +801,7 @@ warmup_candles = max(sma_period, atr_period × 3, long_sma_filter_period if the 
 
 Computed **per combination** (a sweep may include `atr_period: 50` or a 200-period filter, which a fixed candle count would break). The ×3 factor accounts for ta-lib's Wilder smoothing in ATR, which is recursive and converges gradually rather than being exact after `atr_period` bars — matching warm-up length is what keeps backtest ATR values consistent with a live implementation.
 
-Warm-up candles are loaded from `cash` strictly **before** `start_date`. If insufficient history exists, log a warning and delay the first eligible signal until enough candles have accumulated, rather than aborting the run.
+Warm-up candles are loaded from `cash` strictly **before** `start_date` (from the back-adjusted continuous series for `signal_source: continuous_future`, §3). If insufficient history exists, log a warning and delay the first eligible signal until enough candles have accumulated, rather than aborting the run.
 
 Each sweep cell loads its own signal series, starting `warmup_candles` candles before `start_date` (or at the first available candle). Wilder ATR depends on where its series starts, so this keeps a cell's results independent of the other cells in the grid. A crossover is eligible when its candle starts on or after `start_date` and at least `warmup_candles` candles precede it in the series.
 
@@ -794,7 +858,8 @@ One row per signal (filled or skipped):
 - `lots`, `quantity` (`lots × units per lot`), `margin_required`, `equity_at_entry` (§7c)
 - `gross_pnl`, cost breakdown (brokerage, STT, transaction, SEBI, stamp duty, GST), `total_costs`, `net_pnl`
 - `worst_open_pnl` — lowest unrealised gross P&L while open (see "Mark-to-market drawdown")
-- `exit_reason` — `trailing_stop` (a check-candle close beyond the stop), `open_gap` (a session open beyond the stop) or `force_close` for a closed trade; `no_data_entry`, `no_data_exit` or `insufficient_margin` for a skip (§2, §7c)
+- `exit_reason` — `trailing_stop` (a check-candle close beyond the stop), `open_gap` (a session open beyond the stop) or `force_close` for a closed trade; `no_data_entry`, `no_data_exit` or `insufficient_margin` for a skip (§2, §7c); `beyond_stop` for a roll skipped because the price was beyond the carried stop (§8)
+- `entry_kind` — `signal` for a position opened by a signal, `roll` for one opened by `roll_on_force_close` (§8)
 - A spot position still open at the end of data gets no row (§8); it is counted in the summary's `open_at_end`.
 
 Rendering: `NA` for a missing value, `true`/`false` for booleans, ISO timestamps (`2021-03-04T09:15:00`), and Python `repr` for floats. Rows are in entry order.
@@ -945,5 +1010,6 @@ v1 matches the original engine (`backtesting-sma`) except for:
 14. **Debit spreads (§6, §7c, §10)** — new `spread_type` grid key, options only. `credit` (the default) is the original bull put / bear call spread, unchanged. `debit` trades a bull call spread on LONG and a bear put spread on SHORT, with margin equal to the net debit paid. With `credit`, output is byte-identical to the engine before this change.
 15. **Futures + option hedge (§7d)** — new `futures_hedged` instrument type and grid keys `hedge_mode`, `hedge_otm_strikes` and `hedge_otm_pct`. `run_config.csv` gains those three columns (`NA` for the other types); every other type's trades, `combo_id`s and costs are unchanged.
 16. **Long option (§6, §7c, §10)** — new `spread_type` value `long_option`: a LONG buys the ATM call, a SHORT buys the ATM put, with margin equal to the premium paid. `hedge_strikes_away` is not used by these cells and is no longer required when `long_option` is the only `spread_type`. `run_config.csv` gains a `spread_type` column (`NA` for non-options types); trades, `combo_id`s and costs of every other cell are unchanged.
+17. **Continuous futures signals and roll after force-close (§3, §8, §10, §12)** — new futures-only grid keys. `signal_source: continuous_future` takes signals, the ATR stop and the stop checks from a continuous series stitched from the futures contracts (calendar roll `roll_days_before_expiry` before expiry, `add` or `ratio` adjustment, built in memory from 1-minute closes). `roll_on_force_close: true` re-enters the same direction in the next contract after a force-close, carrying the stop over. `trades.csv` gains an `entry_kind` column and `run_config.csv` gains the four keys (`NA` for other types). With the defaults (`index`, `false`), trades, `combo_id`s and costs of every cell are unchanged.
 
 **Checking v1 against the original:** up to commit `df42513` (changes 1–10), with sizing off, the filter off, `strict_reset` and the same parameters, options and futures trade logs matched the original trade for trade: same entries, exits, prices, P&L and costs. The original was run with one combo per config (change 8), and spot was excluded because its sizing changed. Changes 11–13 alter exits and entries by design, so `tests/test_oracle.py` is now skipped. Each difference between `df42513` and the current engine on the real data was traced to one of changes 11–13 (see `docs/TESTING.md`).

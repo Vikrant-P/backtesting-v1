@@ -1,4 +1,5 @@
-"""Command line: `backtest-bot run CONFIG [--dry-run] [--output-dir DIR]`.
+"""Command line: `backtest-bot run CONFIG [--dry-run] [--output-dir DIR]` and
+`backtest-bot series CONFIG [--out DIR]` (export the continuous futures series).
 
 Exit codes: 0 success, 2 config or startup-validation problem, 1 runtime failure.
 """
@@ -14,7 +15,7 @@ from pathlib import Path
 
 import typer
 
-from backtest_bot import data, report
+from backtest_bot import continuous, data, report
 from backtest_bot.config import ConfigError, load_config
 from backtest_bot.metrics import summarize
 from backtest_bot.sweep import run_sweep
@@ -61,7 +62,12 @@ def run(config: Path = typer.Argument(..., help="YAML run configuration"),
     except DataValidationError as e:
         _err(str(e))
         raise typer.Exit(2)
-    for w in warmup_warnings(con, cfg, cells):
+    series = continuous.load_all(con, cfg, cells)
+    for key, ser in series.items():
+        for note in ser.notes:
+            typer.echo(f"NOTE continuous series {key[0]} {key[1]} roll{key[2]} "
+                       f"{key[3]}: {note}", err=True)
+    for w in warmup_warnings(con, cfg, cells, series):
         typer.echo(w, err=True)
 
     per_inst = Counter(c.instrument.folder for c in cells)
@@ -91,7 +97,7 @@ def run(config: Path = typer.Argument(..., help="YAML run configuration"),
                        f"net {s.total_net_pnl:,.2f}")
 
     try:
-        results = run_sweep(con, cfg, cells, on_done=progress)
+        results = run_sweep(con, cfg, cells, on_done=progress, series=series)
         summaries = []
         for r in results:
             report.write_cell(root, r)
@@ -107,6 +113,35 @@ def run(config: Path = typer.Argument(..., help="YAML run configuration"),
         con.close()
     typer.echo(f"output: {root}")
     typer.echo(f"elapsed: {time.monotonic() - started:.1f}s", err=True)
+
+
+@app.command()
+def series(config: Path = typer.Argument(..., help="YAML run configuration"),
+           out: Path = typer.Option(Path("output/series"), "--out",
+                                    help="Directory for the CSV files")) -> None:
+    """Write every continuous futures series of the config to CSV (spec §3)."""
+    try:
+        cfg, cells = load_config(config)
+        con = data.connect_readonly(cfg.database_path)
+    except ConfigError as e:
+        _err(e.render())
+        raise typer.Exit(2)
+    try:
+        built = continuous.load_all(con, cfg, cells)
+    finally:
+        con.close()
+    if not built:
+        _err("no cell uses signal_source: continuous_future")
+        raise typer.Exit(2)
+    out.mkdir(parents=True, exist_ok=True)
+    for (sym, tf, roll_days, adj), ser in built.items():
+        stem = f"{sym}_cf{roll_days}_{adj}"
+        report.write_candles(out / f"{stem}_{tf}.csv", ser.candles)
+        report.write_candles(out / f"{stem}_5m.csv", ser.bars)
+        report.write_rolls(out / f"{stem}_{tf}_rolls.csv", ser.rolls)
+        for note in ser.notes:
+            typer.echo(f"NOTE {stem}: {note}", err=True)
+    typer.echo(f"output: {out}")
 
 
 if __name__ == "__main__":  # pragma: no cover
