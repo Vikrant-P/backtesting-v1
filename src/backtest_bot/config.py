@@ -29,6 +29,13 @@ TIMEFRAMES = ("1h", "2h", "4h", "1d")
 BASE_BAR_MINUTES = 5           # the 5m cash bars every price check runs on
 SESSION_MINUTES = 375          # NSE regular session, 09:15–15:30 (one 1d candle)
 DEFAULT_STOP_CHECK = "5m"
+EXIT_RULES = ("trailing_atr", "close_below_prev_open", "open_below_prev_close",
+              "close_below_slow_sma", "close_below_fast_sma", "ratchet_close")
+DEFAULT_EXIT_RULE = "trailing_atr"
+# combo_id tag per exit rule
+EXIT_RULE_TAGS = {"trailing_atr": "xatr", "close_below_prev_open": "xcpo", "open_below_prev_close": "xopc",
+                  "close_below_slow_sma": "xcss", "close_below_fast_sma": "xcfs",
+                  "ratchet_close": "xrcs"}
 DEFAULT_ROLL_DAYS = 8          # continuous futures: calendar days before expiry (bot DATA-10)
 _CHECK_TF = re.compile(r"([1-9][0-9]*)(m|h)")
 
@@ -149,7 +156,6 @@ PosInt = Annotated[int, Field(gt=0)]
 NonNegInt = Annotated[int, Field(ge=0)]
 PosFloat = Annotated[float, Field(gt=0)]
 Fraction = Annotated[float, Field(gt=0, le=1)]
-Timeframe = Literal["1h", "2h", "4h", "1d"]
 
 
 def _check_tf_ok(v: str) -> str:
@@ -160,6 +166,18 @@ def _check_tf_ok(v: str) -> str:
 
 
 CheckTimeframe = Annotated[str, AfterValidator(_check_tf_ok)]
+
+
+def _signal_tf_ok(v: str) -> str:
+    """Any whole multiple of the 5m base bars (`15m`, `1h`, `90m`) or `1d`; `60m` → `1h`."""
+    minutes = timeframe_minutes(v)  # raises ValueError with the message
+    if v != "1d" and minutes % BASE_BAR_MINUTES:
+        raise ValueError(f"timeframe {v!r} is not a whole multiple of the "
+                         f"{BASE_BAR_MINUTES}m base bars")
+    return v if v == "1d" else canonical_timeframe(v)
+
+
+Timeframe = Annotated[str, AfterValidator(_signal_tf_ok)]
 
 
 class _InstrumentBase(BaseModel):
@@ -243,6 +261,11 @@ class Parameters(BaseModel):
     long_sma_filter_period: _grid(PosInt) = 50
     enable_long_positions: _grid(bool) = True
     enable_short_positions: _grid(bool) = True
+    exit_rule: _grid(Literal["trailing_atr", "close_below_prev_open",
+                             "open_below_prev_close", "close_below_slow_sma",
+                             "close_below_fast_sma", "ratchet_close"]) = DEFAULT_EXIT_RULE
+    ma_type: _grid(Literal["sma", "ema"]) = "sma"
+    entry_mode: _grid(Literal["cross", "state"]) = "cross"
 
     @field_validator("*", mode="after")
     @classmethod
@@ -333,7 +356,7 @@ class RunConfig(BaseModel):
                     problems.append(
                         "parameters.hedge_otm_pct is required when hedge_mode "
                         "includes pct")
-        if "futures" in types and True in p.values("roll_on_force_close"):
+        if types & {"futures", "options"} and True in p.values("roll_on_force_close"):
             # The roll must land in a later contract (bot: fc < days_to_expiry).
             bad = sorted({(d, f) for d in p.values("days_to_expiry")
                           for f in p.values("force_close_before_days_remain_expiry")
@@ -367,13 +390,15 @@ _GRID_KEYS = ("timeframe", "sma_period", "atr_period", "atr_multiplier",
               "signal_source", "roll_days_before_expiry", "adjustment",
               "force_close_before_days_remain_expiry", "roll_on_force_close",
               "enable_long_sma_filter", "long_sma_filter_period",
-              "enable_long_positions", "enable_short_positions")
+              "enable_long_positions", "enable_short_positions",
+              "exit_rule", "ma_type", "entry_mode")
 
 _FUTURES_HEDGE_KEYS = {"hedge_mode", "hedge_otm_strikes", "hedge_otm_pct"}
 _FUTURES_ONLY_KEYS = {"signal_source", "roll_days_before_expiry", "adjustment",
                       "roll_on_force_close"}
 _APPLIES = {
-    "options": set(_GRID_KEYS) - _FUTURES_HEDGE_KEYS - _FUTURES_ONLY_KEYS,
+    "options": (set(_GRID_KEYS) - _FUTURES_HEDGE_KEYS
+                - (_FUTURES_ONLY_KEYS - {"roll_on_force_close"})),
     "futures": set(_GRID_KEYS) - _FUTURES_HEDGE_KEYS - {"hedge_strikes_away", "spread_type"},
     "spot": set(_GRID_KEYS) - _FUTURES_HEDGE_KEYS - _FUTURES_ONLY_KEYS - {
         "days_to_expiry", "hedge_strikes_away", "spread_type",
@@ -415,7 +440,10 @@ class Params:
     signal_source: str | None = None                 # futures: index or continuous_future
     roll_days_before_expiry: int | None = None       # continuous_future only (§3)
     adjustment: str | None = None                    # continuous_future only: add or ratio
-    roll_on_force_close: bool | None = None          # futures only (§8)
+    roll_on_force_close: bool | None = None          # futures and options (§8)
+    exit_rule: str = DEFAULT_EXIT_RULE               # trailing_atr or one of the close-based rules
+    ma_type: str = "sma"                             # sma or ema (trigger and slow MA)
+    entry_mode: str = "cross"                        # cross (SMA crossover) or state (price beyond the line while flat)
 
     @property
     def continuous(self) -> bool:
@@ -424,28 +452,37 @@ class Params:
     @property
     def warmup_candles(self) -> int:
         need = max(self.sma_period, self.atr_period * 3)
-        if self.enable_long_sma_filter:
+        if self.enable_long_sma_filter or self.exit_rule == "close_below_slow_sma":
             need = max(need, self.long_sma_filter_period)
         return need
 
     @property
     def combo_id(self) -> str:
-        parts = [f"tf{self.timeframe}", f"sma{self.sma_period}",
-                 f"atr{self.atr_period}", f"mult{fmt_num(self.atr_multiplier)}"]
-        if self.stop_check_timeframe != DEFAULT_STOP_CHECK:
+        """Every applicable parameter, defaults included, so the id alone says what ran.
+
+        Only parameters that do nothing for the cell are left out: the ATR
+        stop settings when another exit rule replaces the ATR stop, the roll
+        settings on the index signal, the hedge distance of a long option.
+        """
+        atr_stop = self.exit_rule == DEFAULT_EXIT_RULE
+        parts = [f"tf{self.timeframe}", f"sma{self.sma_period}"]
+        if atr_stop or self.hedge_mode == "stop":
+            parts += [f"atr{self.atr_period}", f"mult{fmt_num(self.atr_multiplier)}"]
+        if atr_stop:
             parts.append(f"chk{self.stop_check_timeframe}")
         if self.days_to_expiry is not None:
             parts.append(f"dte{self.days_to_expiry}")
-        if self.continuous:
-            parts.append(f"cf{self.roll_days_before_expiry}")
-            if self.adjustment == "ratio":
-                parts.append("ratio")
+        if self.signal_source is not None:
+            if self.continuous:
+                parts.append(f"cf{self.roll_days_before_expiry}")
+                parts.append(self.adjustment or "add")
+            else:
+                parts.append("sigidx")
         if self.hedge_strikes_away is not None:
             parts.append(f"hedge{self.hedge_strikes_away}")
-        if self.spread_type == "debit":
-            parts.append("debit")
-        elif self.spread_type == "long_option":
-            parts.append("longopt")
+        if self.spread_type is not None:
+            parts.append({"credit": "credit", "debit": "debit",
+                          "long_option": "longopt"}[self.spread_type])
         if self.hedge_mode == "strikes":
             parts.append(f"fhs{self.hedge_otm_strikes}")
         elif self.hedge_mode == "pct":
@@ -454,14 +491,22 @@ class Params:
             parts.append("fhstop")
         if self.force_close_before_days_remain_expiry is not None:
             parts.append(f"fcbd{self.force_close_before_days_remain_expiry}")
-        if self.roll_on_force_close:
-            parts.append("rollfc")
-        if self.enable_long_sma_filter:
-            parts.append(f"lsma{self.long_sma_filter_period}")
+        if self.roll_on_force_close is not None:
+            parts.append("rollfc" if self.roll_on_force_close else "norollfc")
+        parts.append(f"lsma{self.long_sma_filter_period}" if self.enable_long_sma_filter
+                     else "nolsma")
+        tag = EXIT_RULE_TAGS[self.exit_rule]
+        if self.exit_rule == "close_below_slow_sma":
+            tag += str(self.long_sma_filter_period)  # the slow MA length is part of the rule
+        parts.append(tag)
+        parts.append(f"ma{self.ma_type}")
+        parts.append(f"entry{self.entry_mode}")
         if not self.enable_short_positions:
             parts.append("longonly")
         elif not self.enable_long_positions:
             parts.append("shortonly")
+        else:
+            parts.append("bothdir")
         return "_".join(parts)
 
 
@@ -504,7 +549,16 @@ def expand_grid(cfg: RunConfig) -> list[Cell]:
             if not (kv["enable_long_positions"] or kv["enable_short_positions"]):
                 continue  # both directions off: could never trade
             if not kv["enable_long_sma_filter"]:
-                kv["long_sma_filter_period"] = None
+                # the slow-MA exit still needs its period
+                if kv["exit_rule"] != "close_below_slow_sma":
+                    kv["long_sma_filter_period"] = None
+            if kv["exit_rule"] != "trailing_atr":
+                # No ATR stop runs: its settings collapse (to the first grid value) so identical cells dedupe.
+                # futures_hedged hedge_mode=stop still reads atr_multiplier.
+                if kv.get("hedge_mode") != "stop":
+                    kv["atr_multiplier"] = cfg.parameters.values("atr_multiplier")[0]
+                    kv["atr_period"] = cfg.parameters.values("atr_period")[0]
+                kv["stop_check_timeframe"] = DEFAULT_STOP_CHECK
             if kv.get("signal_source") == "index":
                 # Roll settings only shape the continuous series.
                 kv["roll_days_before_expiry"] = None

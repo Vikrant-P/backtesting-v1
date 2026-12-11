@@ -52,6 +52,9 @@ Each key takes one value or a list. The engine runs every combination.
 | `sma_period` | all | yes |
 | `atr_period` | all | yes |
 | `atr_multiplier` | all | yes |
+| `exit_rule` | all | no (`trailing_atr`): `trailing_atr`, `close_below_prev_open`, `open_below_prev_close`, `close_below_slow_sma`, `close_below_fast_sma` or `ratchet_close`. The close-based rules are tested per completed signal candle and fill at the next 5m open, with no hard stop (spec §4) |
+| `ma_type` | all | no (`sma`): `sma` or `ema`, for the trigger MA and the filter/slow MA (spec §3) |
+| `entry_mode` | all | no (`cross`): `cross` waits for the close to cross the line; `state` enters whenever flat and the close is beyond it, like the TradingView strategy (spec §3) |
 | `stop_check_timeframe` | all | no (`5m`): the candle whose close is tested against the stop, `<N>m` or `<N>h`. A multiple of 5m; `timeframe` must be a whole multiple of it |
 | `days_to_expiry` | options, futures, futures_hedged | when one of those instruments is configured |
 | `force_close_before_days_remain_expiry` | options, futures, futures_hedged | as above |
@@ -63,7 +66,7 @@ Each key takes one value or a list. The engine runs every combination.
 | `signal_source` | futures | no (`index`): `index` = signals and stop from the NIFTY index candles; `continuous_future` = from one series stitched from the futures contracts (built in memory from 1-minute closes, spec §3) |
 | `roll_days_before_expiry` | futures, `continuous_future` only | no (`8`): the series moves to the next contract at the first session on or after expiry − this many calendar days |
 | `adjustment` | futures, `continuous_future` only | no (`add`): `add` shifts each contract by the roll gap (keeps points, so ATR), `ratio` scales it (keeps %) |
-| `roll_on_force_close` | futures | no (`false`): after a force-close, re-enter the same direction in the next contract, carrying the stop over (spec §8). Needs `force_close_before_days_remain_expiry` < `days_to_expiry` |
+| `roll_on_force_close` | futures, options | no (`false`): after a force-close, re-enter the same direction in the next contract (futures) or next expiry (options), carrying the stop over (spec §8). Needs `force_close_before_days_remain_expiry` < `days_to_expiry` |
 | `enable_long_sma_filter` | all | no (`false`) |
 | `long_sma_filter_period` | all, filter on only | no (`50`) |
 | `enable_long_positions` | all | no (`true`) |
@@ -84,7 +87,7 @@ Each key takes one value or a list. The engine runs every combination.
 - Grid keys that no configured instrument uses are ignored.
 - `backtest-bot run CONFIG --dry-run` prints the number of cells per instrument without running anything.
 
-`combo_id` is built from the applicable keys in a fixed order, e.g. `tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1` (options) or `tf4h_sma7_atr24_mult3_dte14_fhs4_fcbd1` / `_fhp1.5_` / `_fhstop_` (futures_hedged), with `_debit` after `hedge…` for a debit spread (`credit` adds nothing) or `_longopt` in place of `hedge…` for a long option, `_lsma50` appended when the filter is on, and `_longonly` or `_shortonly` appended when a direction is off.
+`combo_id` lists every applicable parameter, defaults included, in a fixed order, so the id shows what ran, e.g. `tf4h_sma7_atr24_mult3_chk5m_dte14_hedge4_credit_fcbd1_nolsma_xatr_masma_entrycross_bothdir` (options). Tokens: `tf` `sma` `atr` `mult` `chk` (stop-check timeframe) `dte` `sigidx`/`cf<days>_add|ratio` `hedge` `credit|debit|longopt` `fhs`/`fhp`/`fhstop` `fcbd` `rollfc|norollfc` `lsma<N>|nolsma` `xatr|xcpo|xopc|xcss<N>|xcfs|xrcs` `masma|maema` `entrycross|entrystate` `bothdir|longonly|shortonly`. The ATR tokens are left out when `exit_rule` is not `trailing_atr`. See the spec (§10) for the full table.
 
 ## Startup data validation
 

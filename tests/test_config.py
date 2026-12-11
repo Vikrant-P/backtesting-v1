@@ -40,7 +40,7 @@ def test_base_config_is_valid():
 
 def test_every_problem_reported_at_once():
     cfg = make_cfg(instrument=dict(FUTURES, lot_size=0, bogus=1),
-                   parameters={"sma_period": [7, 7], "timeframe": "5m"},
+                   parameters={"sma_period": [7, 7], "timeframe": "7m"},
                    data_lookahead=-1)
     found = problems(cfg)
     assert len(found) >= 5
@@ -135,9 +135,9 @@ def test_full_enumeration_and_order():
     cells = _cells([FUTURES], timeframe=["1h", "4h"], sma_period=[7, 14],
                    atr_multiplier=[2.5, 3])
     assert len(cells) == 8
-    assert cells[0].combo_id == "tf1h_sma7_atr1_mult2.5_dte7_fcbd1"
-    assert cells[1].combo_id == "tf1h_sma7_atr1_mult3_dte7_fcbd1"
-    assert cells[-1].combo_id == "tf4h_sma14_atr1_mult3_dte7_fcbd1"
+    assert cells[0].combo_id == "tf1h_sma7_atr1_mult2.5_chk5m_dte7_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir"
+    assert cells[1].combo_id == "tf1h_sma7_atr1_mult3_chk5m_dte7_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir"
+    assert cells[-1].combo_id == "tf4h_sma14_atr1_mult3_chk5m_dte7_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir"
 
 
 def test_non_applicable_keys_collapse():
@@ -148,21 +148,25 @@ def test_non_applicable_keys_collapse():
         by_type.setdefault(c.instrument.instrument_type, []).append(c.combo_id)
     assert len(by_type["options"]) == 4
     assert len(by_type["futures"]) == 2
-    assert by_type["spot"] == ["tf4h_sma2_atr1_mult1"]
+    assert by_type["spot"] == ["tf4h_sma2_atr1_mult1_chk5m_nolsma_xatr_masma_entrycross_bothdir"]
 
 
 def test_filter_period_dropped_when_filter_off():
     cells = _cells([SPOT], enable_long_sma_filter=[False, True],
                    long_sma_filter_period=[50, 200])
     assert [c.combo_id for c in cells] == [
-        "tf4h_sma2_atr1_mult1", "tf4h_sma2_atr1_mult1_lsma50",
-        "tf4h_sma2_atr1_mult1_lsma200"]
+        "tf4h_sma2_atr1_mult1_chk5m_nolsma_xatr_masma_entrycross_bothdir", "tf4h_sma2_atr1_mult1_chk5m_lsma50_xatr_masma_entrycross_bothdir",
+        "tf4h_sma2_atr1_mult1_chk5m_lsma200_xatr_masma_entrycross_bothdir"]
 
 
 def test_combo_id_formats():
     assert fmt_num(3.0) == "3" and fmt_num(2.5) == "2.5" and fmt_num(14) == "14"
-    p = Params("4h", 7, 24, 3.0, 14, 4, 1)
-    assert p.combo_id == "tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1"
+    p = Params("4h", 7, 24, 3.0, 14, 4, 1, spread_type="credit")
+    assert p.combo_id == "tf4h_sma7_atr24_mult3_chk5m_dte14_hedge4_credit_fcbd1_nolsma_xatr_masma_entrycross_bothdir"
+    # a close-based exit has no ATR stop, so the ATR tokens are left out
+    q = Params("4h", 7, 24, 3.0, exit_rule="close_below_prev_open", ma_type="ema",
+               entry_mode="state", enable_short_positions=False)
+    assert q.combo_id == "tf4h_sma7_nolsma_xcpo_maema_entrystate_longonly"
 
 
 def test_warmup_candles():
@@ -228,9 +232,9 @@ def test_direction_grid_drops_both_off_and_suffixes_combo_id():
     cells = _cells([FUTURES], enable_long_positions=[True, False],
                    enable_short_positions=[True, False])
     assert [c.combo_id for c in cells] == [
-        "tf4h_sma2_atr1_mult1_dte7_fcbd1",
-        "tf4h_sma2_atr1_mult1_dte7_fcbd1_longonly",
-        "tf4h_sma2_atr1_mult1_dte7_fcbd1_shortonly"]
+        "tf4h_sma2_atr1_mult1_chk5m_dte7_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir",
+        "tf4h_sma2_atr1_mult1_chk5m_dte7_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_longonly",
+        "tf4h_sma2_atr1_mult1_chk5m_dte7_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_shortonly"]
     assert [(c.params.enable_long_positions, c.params.enable_short_positions)
             for c in cells] == [(True, True), (True, False), (False, True)]
 
@@ -238,7 +242,7 @@ def test_direction_grid_drops_both_off_and_suffixes_combo_id():
 def test_direction_suffix_after_filter():
     cells = _cells([SPOT], enable_long_sma_filter=True, long_sma_filter_period=50,
                    enable_short_positions=False)
-    assert cells[0].combo_id == "tf4h_sma2_atr1_mult1_lsma50_longonly"
+    assert cells[0].combo_id == "tf4h_sma2_atr1_mult1_chk5m_lsma50_xatr_masma_entrycross_longonly"
 
 
 def test_both_directions_off_everywhere_rejected():
@@ -252,9 +256,9 @@ def test_both_directions_off_everywhere_rejected():
 def test_cells_numbered_across_instruments():
     cells = _cells([FUTURES, SPOT], sma_period=[2, 3])
     assert [c.number for c in cells] == [1, 2, 3, 4]
-    assert cells[0].folder_name == "001_tf4h_sma2_atr1_mult1_dte7_fcbd1"
-    assert cells[3].folder_name == "004_tf4h_sma3_atr1_mult1"
-    assert cells[3].label == "NIFTY_spot/004_tf4h_sma3_atr1_mult1"
+    assert cells[0].folder_name == "001_tf4h_sma2_atr1_mult1_chk5m_dte7_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir"
+    assert cells[3].folder_name == "004_tf4h_sma3_atr1_mult1_chk5m_nolsma_xatr_masma_entrycross_bothdir"
+    assert cells[3].label == "NIFTY_spot/004_tf4h_sma3_atr1_mult1_chk5m_nolsma_xatr_masma_entrycross_bothdir"
 
 
 def test_cell_number_width_grows_past_999():
@@ -271,9 +275,9 @@ def test_stop_check_timeframe_defaults_to_5m_and_is_a_grid_key():
     cells = expand_grid(cfg)
     assert [c.params.stop_check_timeframe for c in cells] == ["5m", "15m", "1h"]
     assert [c.combo_id for c in cells] == [
-        "tf1h_sma2_atr1_mult1_dte7_fcbd1",           # the default adds nothing
-        "tf1h_sma2_atr1_mult1_chk15m_dte7_fcbd1",
-        "tf1h_sma2_atr1_mult1_chk1h_dte7_fcbd1",
+        "tf1h_sma2_atr1_mult1_chk5m_dte7_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir",           # the default adds nothing
+        "tf1h_sma2_atr1_mult1_chk15m_dte7_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir",
+        "tf1h_sma2_atr1_mult1_chk1h_dte7_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir",
     ]
     default = expand_grid(parse_config(make_cfg()))
     assert default[0].params.stop_check_timeframe == "5m"
@@ -317,7 +321,7 @@ def test_daily_signal_accepts_any_check_within_a_session(check):
 def test_spread_type_defaults_to_credit_and_keeps_the_combo_id():
     (cell,) = _cells([OPTIONS])
     assert cell.params.spread_type == "credit"
-    assert cell.combo_id == "tf4h_sma2_atr1_mult1_dte7_hedge1_fcbd1"
+    assert cell.combo_id == "tf4h_sma2_atr1_mult1_chk5m_dte7_hedge1_credit_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir"
 
 
 def test_spread_type_grid_doubles_options_only():
@@ -326,8 +330,8 @@ def test_spread_type_grid_doubles_options_only():
     for c in cells:
         by_type.setdefault(c.instrument.instrument_type, []).append(c)
     assert [c.combo_id for c in by_type["options"]] == [
-        "tf4h_sma2_atr1_mult1_dte7_hedge1_fcbd1",
-        "tf4h_sma2_atr1_mult1_dte7_hedge1_debit_fcbd1"]
+        "tf4h_sma2_atr1_mult1_chk5m_dte7_hedge1_credit_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir",
+        "tf4h_sma2_atr1_mult1_chk5m_dte7_hedge1_debit_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir"]
     assert [c.params.spread_type for c in by_type["options"]] == ["credit", "debit"]
     assert len(by_type["futures"]) == 1 and by_type["futures"][0].params.spread_type is None
     assert len(by_type["spot"]) == 1
@@ -349,16 +353,16 @@ def test_spread_type_is_not_an_instrument_key():
 def test_long_option_combo_id_drops_the_hedge_distance():
     (cell,) = _cells([OPTIONS], spread_type="long_option")
     assert cell.params.hedge_strikes_away is None
-    assert cell.combo_id == "tf4h_sma2_atr1_mult1_dte7_longopt_fcbd1"
+    assert cell.combo_id == "tf4h_sma2_atr1_mult1_chk5m_dte7_longopt_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir"
 
 
 def test_long_option_collapses_hedge_values():
     cells = _cells([OPTIONS], spread_type=["credit", "long_option"],
                    hedge_strikes_away=[2, 4])
     assert [c.combo_id for c in cells] == [
-        "tf4h_sma2_atr1_mult1_dte7_hedge2_fcbd1",
-        "tf4h_sma2_atr1_mult1_dte7_longopt_fcbd1",
-        "tf4h_sma2_atr1_mult1_dte7_hedge4_fcbd1"]
+        "tf4h_sma2_atr1_mult1_chk5m_dte7_hedge2_credit_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir",
+        "tf4h_sma2_atr1_mult1_chk5m_dte7_longopt_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir",
+        "tf4h_sma2_atr1_mult1_chk5m_dte7_hedge4_credit_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir"]
     assert [c.params.spread_type for c in cells] == ["credit", "long_option", "credit"]
 
 
@@ -366,7 +370,7 @@ def test_long_option_alone_needs_no_hedge_strikes_away():
     cfg = make_cfg(instrument=OPTIONS, parameters={"spread_type": "long_option"})
     del cfg["parameters"]["hedge_strikes_away"]
     (cell,) = expand_grid(parse_config(cfg))
-    assert cell.combo_id == "tf4h_sma2_atr1_mult1_dte7_longopt_fcbd1"
+    assert cell.combo_id == "tf4h_sma2_atr1_mult1_chk5m_dte7_longopt_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir"
 
 
 @pytest.mark.parametrize("spread", ["credit", "debit", ["long_option", "debit"]])
@@ -389,7 +393,7 @@ def test_continuous_keys_default_to_index_and_add_nothing_to_combo_id():
     p = cell.params
     assert (p.signal_source, p.roll_days_before_expiry, p.adjustment,
             p.roll_on_force_close) == ("index", None, None, False)
-    assert cell.combo_id == "tf4h_sma2_atr1_mult1_dte7_fcbd1"
+    assert cell.combo_id == "tf4h_sma2_atr1_mult1_chk5m_dte7_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir"
 
 
 def test_continuous_combo_ids():
@@ -399,10 +403,10 @@ def test_continuous_combo_ids():
     ids = [c.combo_id for c in cells]
     # index drops the roll settings: 1 index + 2 × 2 continuous, each × 2 roll flags
     assert len(ids) == 10
-    assert "tf4h_sma2_atr1_mult1_dte9_fcbd1" in ids
-    assert "tf4h_sma2_atr1_mult1_dte9_fcbd1_rollfc" in ids
-    assert "tf4h_sma2_atr1_mult1_dte9_cf5_fcbd1" in ids
-    assert "tf4h_sma2_atr1_mult1_dte9_cf8_ratio_fcbd1_rollfc" in ids
+    assert "tf4h_sma2_atr1_mult1_chk5m_dte9_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir" in ids
+    assert "tf4h_sma2_atr1_mult1_chk5m_dte9_sigidx_fcbd1_rollfc_nolsma_xatr_masma_entrycross_bothdir" in ids
+    assert "tf4h_sma2_atr1_mult1_chk5m_dte9_cf5_add_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir" in ids
+    assert "tf4h_sma2_atr1_mult1_chk5m_dte9_cf8_ratio_fcbd1_rollfc_nolsma_xatr_masma_entrycross_bothdir" in ids
 
 
 def test_continuous_keys_apply_to_futures_only():
@@ -411,9 +415,10 @@ def test_continuous_keys_apply_to_futures_only():
     by_type = {}
     for c in cells:
         by_type.setdefault(c.instrument.instrument_type, []).append(c.params)
-    assert len(by_type["options"]) == 1 and len(by_type["spot"]) == 1
+    assert len(by_type["options"]) == 2 and len(by_type["spot"]) == 1  # options: roll only
     assert len(by_type["futures"]) == 4
     assert by_type["options"][0].signal_source is None
+    assert {p.roll_on_force_close for p in by_type["options"]} == {False, True}
     assert by_type["spot"][0].roll_on_force_close is None
 
 
@@ -434,3 +439,16 @@ def test_bad_continuous_values_are_rejected():
     text = " ".join(found)
     assert "signal_source" in text and "adjustment" in text
     assert "roll_days_before_expiry" in text
+
+
+def test_signal_timeframe_any_multiple_of_5m():
+    def ids(tfs, chk="5m"):
+        cfg = parse_config(make_cfg("x.duckdb", parameters={
+            "timeframe": tfs, "stop_check_timeframe": chk}))
+        return [c.params.timeframe for c in expand_grid(cfg)]
+    assert ids(["15m", "60m", "90m", "1d"]) == ["15m", "1h", "90m", "1d"]
+    with pytest.raises(ConfigError, match="not a whole multiple"):
+        parse_config(make_cfg("x.duckdb", parameters={"timeframe": ["7m"]}))
+    with pytest.raises(ConfigError, match="not a whole multiple"):
+        parse_config(make_cfg("x.duckdb", parameters={"timeframe": ["25m"],
+                                                      "stop_check_timeframe": "10m"}))

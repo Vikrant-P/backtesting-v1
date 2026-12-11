@@ -60,7 +60,7 @@ cost_model_enabled: true
 #   Notes
 #   - Both modes need a fresh cross. Being above the SMA after an exit is never
 #     a signal, so a position that was force-closed at expiry stays flat until
-#     the next cross (options and futures; roll_on_force_close is futures only).
+#     the next cross (options and futures; roll_on_force_close works for both).
 #   - With shorts disabled, immediate gives mostly the same entries as
 #     strict_reset (the down-cross is gated and counted as short_disabled).
 #     It can still re-enter faster after a whipsaw, because strict_reset first
@@ -164,10 +164,33 @@ parameters:
   enable_long_sma_filter: false    # [false]   true = LONG needs the close above both the SMA
                                    #           and a longer SMA, SHORT below both
   long_sma_filter_period: 50       # [50]      the longer SMA; used only when the filter is on
+                                   #           (also the slow MA of exit_rule close_below_slow_sma)
+  ma_type: sma                     # [sma]     sma | ema: the moving average type, for both the
+                                   #           trigger MA and the longer one. [sma, ema] compares them
+  entry_mode: cross                # [cross]   cross = enter on the close crossing the line, then wait
+                                   #           for a reset (re_entry_mode);
+                                   #           state = enter whenever flat and the close is beyond
+                                   #           the line (the TradingView "MR System" entry), no
+                                   #           crossover needed. [cross, state] compares them
   enable_long_positions: true      # [true]    allow LONG entries
   enable_short_positions: true     # [true]    allow SHORT entries
                                    #           [true, false] compares long+short with long-only;
                                    #           a combination with both false is skipped
+
+  # --- Exit rule (all types): exactly one is active per cell ------------------
+  exit_rule: trailing_atr          # [trailing_atr]  trailing_atr = the ATR trailing stop below
+                                   #   close_below_prev_open   close < previous candle's open
+                                   #   open_below_prev_close   open < previous candle's close
+                                   #   close_below_slow_sma    close < the longer MA
+                                   #   close_below_fast_sma    close < the trigger MA
+                                   #   ratchet_close           close < the highest close since
+                                   #                           entry (a close-based ratcheting stop)
+                                   # SHORT mirrors each. The close-based rules are tested on each
+                                   # completed signal candle (from the entry candle) and fill at the
+                                   # next 5m bar's open; they have no intraday or gap stop.
+                                   # A list sweeps the rules; atr_period, atr_multiplier and
+                                   # stop_check_timeframe only matter for trailing_atr (and
+                                   # atr_period/atr_multiplier for hedge_mode: stop).
 
   # --- Exit: ATR trailing stop (all types) -----------------------------------
   atr_period: 24                   # required  Wilder ATR length, in signal candles

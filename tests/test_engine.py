@@ -206,7 +206,7 @@ def test_5m_check_is_the_default_and_a_mid_session_breach_is_unchanged(market, c
     db = base_world(market, bars={date(2020, 1, 8): drop_at(D(1, 8, 10, 0), 100.5)})
     params = {} if check is None else {"stop_check_timeframe": check}
     res = one(run_engine(make_cfg(db, FUT, params)))
-    assert res.cell.combo_id == "tf4h_sma2_atr1_mult1_dte7_fcbd1"
+    assert res.cell.combo_id == "tf4h_sma2_atr1_mult1_chk5m_dte7_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir"
     r = res.rows[0]
     assert (r.exit_ts, r.exit_reason, r.final_trailing_stop) == (
         D(1, 8, 10, 5), "trailing_stop", 101.0)
@@ -395,7 +395,7 @@ def test_debit_long_is_a_bull_call_spread(market):
     db = options_world(market, {95.0: 10.0, 100.0: 7.0, 105.0: 4.0, 110.0: 2.0}, "CALL",
                        exit_ladder={95.0: 8.0, 100.0: 5.0, 105.0: 3.0, 110.0: 1.5})
     res = one(run_engine(make_cfg(db, OPT, DEBIT)))
-    assert res.cell.combo_id.endswith("_hedge1_debit_fcbd1")
+    assert res.cell.combo_id.split("_nolsma")[0].endswith("_hedge1_debit_fcbd1_norollfc")
     r = res.rows[0]
     atm, otm = r.fill.legs
     # spot 103: ATM 105 bought; one listed strike higher, 110, sold
@@ -475,7 +475,7 @@ def test_long_option_long_buys_the_atm_call(market):
     db = options_world(market, {95.0: 10.0, 100.0: 7.0, 105.0: 4.0, 110.0: 2.0}, "CALL",
                        exit_ladder={95.0: 8.0, 100.0: 5.0, 105.0: 3.0, 110.0: 1.5})
     res = one(run_engine(make_cfg(db, OPT, LONG_OPT)))
-    assert res.cell.combo_id.endswith("_dte7_longopt_fcbd1")
+    assert res.cell.combo_id.split("_nolsma")[0].endswith("_dte7_longopt_fcbd1_norollfc")
     r = res.rows[0]
     (leg,) = r.fill.legs
     # spot 103: nearest listed strike 105, bought; nothing sold against it
@@ -754,6 +754,33 @@ def test_without_roll_on_force_close_the_strategy_stays_flat(market):
     assert [r.exit_reason for r in rows] == ["force_close"]
 
 
+def test_options_roll_reopens_the_spread_in_the_next_expiry(market):
+    """The same roll as for futures: a spread force-closed on Jan 8 is re-opened at that
+    bar's close in the next expiry (Jan 16), with the stop carried over."""
+    base_candles(market)
+    for day in WEEKDAYS[2:]:
+        market.bars(day, drop_at(D(1, 9, 10, 0), 100.5) if day == date(2020, 1, 9) else 104.0)
+    for e in (date(2019, 12, 26), NEAR, date(2020, 1, 16)):
+        market.expiry("options", e)
+    market.option(D(1, 6, 9, 16), NEAR, "PUT", 50.0, 1.0)
+    market.ladder(D(1, 7, 9, 16), NEAR, "PUT", {95.0: 1.0, 100.0: 3.0, 105.0: 6.0, 110.0: 9.0})
+    market.ladder(D(1, 8, 15, 30), NEAR, "PUT", {95.0: 1.0, 100.0: 2.0, 105.0: 4.0, 110.0: 8.0})
+    market.ladder(D(1, 8, 15, 30), date(2020, 1, 16), "PUT",
+                  {95.0: 2.0, 100.0: 4.0, 105.0: 7.0, 110.0: 10.0})
+    market.ladder(D(1, 9, 10, 5), date(2020, 1, 16), "PUT",
+                  {95.0: 1.0, 100.0: 3.0, 105.0: 5.0, 110.0: 9.0})
+    db = market.close()
+    res = one(run_engine(make_cfg(db, OPT, ROLL)))
+    assert res.cell.combo_id.split("_nolsma")[0].endswith("_fcbd1_rollfc")
+    old, new = res.rows
+    assert (old.exit_reason, old.entry_kind, old.fill.expiry) == ("force_close", "signal", NEAR)
+    assert (new.entry_kind, new.entry_ts, new.fill.expiry) == (
+        "roll", D(1, 8, 15, 30), date(2020, 1, 16))
+    assert new.initial_stop == old.final_trailing_stop
+    assert [leg.entry_price for leg in new.fill.legs] == [7.0, 4.0]
+    assert new.exit_reason == "trailing_stop"
+
+
 # --- signals from the continuous futures series (spec §3) -----------------------------
 
 def test_continuous_cell_trades_on_the_adjusted_futures_series(market):
@@ -771,7 +798,7 @@ def test_continuous_cell_trades_on_the_adjusted_futures_series(market):
     cfg = make_cfg(db, FUT, {"signal_source": "continuous_future"},
                    end_date=date(2020, 1, 14))
     res = one(run_engine(cfg))
-    assert res.cell.combo_id == "tf4h_sma2_atr1_mult1_dte7_cf8_fcbd1"
+    assert res.cell.combo_id == "tf4h_sma2_atr1_mult1_chk5m_dte7_cf8_add_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir"
     (r,) = res.rows
     # cross on Jan 10 09:15 (series 100 → 110, SMA 105); entry at the next candle
     assert (r.direction, r.entry_ts, r.entry_price) == ("LONG", D(1, 10, 13, 15), 110.0)

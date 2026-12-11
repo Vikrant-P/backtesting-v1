@@ -9,6 +9,9 @@ One chronological pass over the 5m bars. Per bar, in order (spec §4
      c. if the bar completes a stop-check candle: that candle's close against
         the stop as it was before any signal candle completing at the same time;
         a breach on the date's last check candle is discarded (counted)
+     (b and c apply to `exit_rule: trailing_atr` only. The close-based rules
+     instead arm an exit when a signal candle completes, and fill it at the
+     open of the next 5m bar, before any other check: spec §4 "Exit rules".)
   3. ratchet the stop with every signal candle that has completed — after the
      check, so a tighter stop applies from the next check candle
   4. on exit, settle the trade (exit fill, P&L, costs, account) and pick the
@@ -42,6 +45,12 @@ FORCE_CLOSE = "force_close"
 NO_DATA_ENTRY = "no_data_entry"
 NO_DATA_EXIT = "no_data_exit"
 INSUFFICIENT_MARGIN = "insufficient_margin"
+# exit_rule -> the exit_reason of the close-based rules
+RULE_REASONS = {"close_below_prev_open": "close_lt_prev_open",
+                "open_below_prev_close": "open_lt_prev_close",
+                "close_below_slow_sma": "close_lt_slow_ma",
+                "close_below_fast_sma": "close_lt_fast_ma",
+                "ratchet_close": "close_stop"}
 BEYOND_STOP = "beyond_stop"        # a roll skipped: the price is beyond the carried stop
 
 SIGNAL = "signal"                  # entry_kind: opened by a signal
@@ -98,10 +107,12 @@ class _Position:
     quantity: int
     margin_required: float
     equity_at_entry: float
-    initial_stop: float
-    stop: float
+    initial_stop: float | None      # None under the close-based exit rules
+    stop: float | None
     force_close_day: date | None
     marker: Marker
+    pending_exit: str | None = None  # close-based rules: exit at the next bar's open
+    close_stop: float | None = None  # ratchet_close: the highest (lowest) close so far
     marks: list[tuple[datetime, float]] = field(default_factory=list)
     worst: float | None = None
     hh: float | None = None
@@ -189,10 +200,12 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
              vehicle: Vehicle) -> CellResult:
     p, inst = cell.params, cell.instrument
     mult = p.atr_multiplier
+    rule = p.exit_rule
+    atr_mode = rule == "trailing_atr"
     ind = compute_indicators(candles, p)
     book = SignalBook(candles, ind, p.warmup_candles,
                       datetime.combine(cfg.start_date, time.min), cfg.re_entry_mode,
-                      p.enable_long_positions, p.enable_short_positions)
+                      p.enable_long_positions, p.enable_short_positions, p.entry_mode)
     account = Account(inst.starting_capital)
     realised = inst.starting_capital          # equity after the last filled trade
     mtm_curve: list[tuple[datetime | None, float]] = [(None, realised)]
@@ -223,7 +236,7 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
                                  INSUFFICIENT_MARGIN, fill=fill, lots=0, quantity=0,
                                  equity_at_entry=equity))
             return None
-        stop0 = initial_stop(sig, mult)
+        stop0 = initial_stop(sig, mult) if atr_mode else None
         fc_day = (force_close_day(fill.expiry, p.force_close_before_days_remain_expiry,
                                   trading_days, sig.entry_ts.date())
                   if fill.expiry is not None else None)
@@ -242,7 +255,8 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
         row = TradeRow(sig.direction, pos.rolled_at if rolled else sig.entry_ts,
                        pos.rolled_ref if rolled else sig.entry_ref_price, reason,
                        exit_ts=exit_ts, initial_stop=pos.initial_stop,
-                       final_trailing_stop=pos.stop, fill=fill, lots=pos.lots,
+                       final_trailing_stop=pos.stop if atr_mode else pos.close_stop,
+                       fill=fill, lots=pos.lots,
                        quantity=pos.quantity, margin_required=pos.margin_required,
                        equity_at_entry=pos.equity_at_entry,
                        data_gap_count=pos.gap_count, total_gap_minutes=pos.gap_minutes,
@@ -274,7 +288,7 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
         d = sig.direction
         if not (p.enable_long_positions if d == LONG else p.enable_short_positions):
             return None
-        if breached(d, price, old.stop):
+        if atr_mode and breached(d, price, old.stop):
             rows.append(TradeRow(d, ts, price, BEYOND_STOP, initial_stop=old.stop,
                                  entry_kind=ROLL))
             return None
@@ -298,8 +312,8 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
         until = datetime.combine(fc_day + timedelta(days=1), time.min)
         marker = vehicle.marker(fill, d, quantity, ts, until)
         return _Position(sig, fill, lots, quantity, lots * fill.margin_per_lot, realised,
-                         old.stop, old.stop, fc_day, marker, hh=old.hh, ll=old.ll,
-                         rolled_at=ts, rolled_ref=price)
+                         old.stop, old.stop, fc_day, marker, close_stop=old.close_stop,
+                         hh=old.hh, ll=old.ll, rolled_at=ts, rolled_ref=price)
 
     def ratchet(due: list[int]) -> None:
         """Apply completed signal candles to the open position's stop (spec §4)."""
@@ -315,6 +329,42 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
             else:
                 pos.ll = candles.low[i] if pos.ll is None else min(pos.ll, candles.low[i])
                 pos.stop = min(pos.stop, float(pos.ll) + atr_i * mult)
+
+    def evaluate(due: list[int]) -> None:
+        """Apply completed signal candles to the open position's exit rule: ratchet
+        the ATR stop, or test a close-based rule and arm `pending_exit` (spec §4
+        "Exit rules"). Candles before the entry candle are skipped; the entry
+        candle itself is the first one tested."""
+        if atr_mode:
+            ratchet(due)
+            return
+        for i in due:
+            if pos is None or pos.pending_exit is not None:
+                return
+            if candles.ts[i] < pos.signal.entry_ts or i == 0:
+                continue
+            long = pos.signal.direction == LONG
+            close_i = float(candles.close[i])
+            if rule == "close_below_prev_open":
+                ref = float(candles.open[i - 1])
+                hit = close_i < ref if long else close_i > ref
+            elif rule == "open_below_prev_close":
+                o, ref = float(candles.open[i]), float(candles.close[i - 1])
+                hit = o < ref if long else o > ref
+            elif rule in ("close_below_slow_sma", "close_below_fast_sma"):
+                line = ind.slow_ma if rule == "close_below_slow_sma" else ind.sma
+                ref = float(line[i])
+                hit = close_i < ref if long else close_i > ref
+            else:  # ratchet_close
+                if pos.close_stop is None:
+                    pos.close_stop, hit = close_i, False
+                else:
+                    hit = (close_i < pos.close_stop if long else close_i > pos.close_stop)
+                    if not hit:
+                        pos.close_stop = (max(pos.close_stop, close_i) if long
+                                          else min(pos.close_stop, close_i))
+            if hit:
+                pos.pending_exit = RULE_REASONS[rule]
 
     for k in range(n_bars):
         ts = bars.ts[k]
@@ -336,7 +386,10 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
         while ci < len(completions) and completions[ci][0] <= close_time:
             t, i = completions[ci]
             ci += 1
-            (early if t < ts else before if t < check_time else after).append(i)
+            # The close-based rules fill at the next bar's open, so a candle completing
+            # exactly at this bar's start (a data hole) is already due for it.
+            late = t < ts or (t == ts and not atr_mode)
+            (early if late else before if t < check_time else after).append(i)
 
         # 1. open the pending signal at its entry candle
         while pos is None and pending is not None and ts >= pending.entry_ts:
@@ -351,7 +404,7 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
             continue
 
         # 2. checks, in the live bot's order
-        ratchet(early)
+        evaluate(early)
         direction = pos.signal.direction
         exit_ts = exit_px = reason = None
         if (pos.force_close_day is not None
@@ -360,14 +413,16 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
             exit_ts, exit_px, reason = close_time, bar_close, FORCE_CLOSE
         else:
             if prev_ts is None or prev_ts.date() != ts.date():
-                if breached(direction, bar_open, pos.stop):     # session open
+                if atr_mode and breached(direction, bar_open, pos.stop):  # session open
                     exit_ts, exit_px, reason = ts, bar_open, OPEN_GAP
             elif (ts - prev_ts).total_seconds() / 60.0 > cfg.max_data_gap_minutes:
                 pos.gap_count += 1                               # reported only
                 pos.gap_minutes += int((ts - prev_ts).total_seconds() / 60.0 - 5)
+            if exit_ts is None and pos.pending_exit is not None:
+                exit_ts, exit_px, reason = ts, bar_open, pos.pending_exit
             if exit_ts is None:
-                ratchet(before)
-                if chk is not None and breached(direction, bar_close, pos.stop):
+                evaluate(before)
+                if atr_mode and chk is not None and breached(direction, bar_close, pos.stop):
                     if chk.last:
                         pos.discarded += 1  # market closed: the next open decides
                     else:
@@ -389,7 +444,7 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
             pos = new  # the rolled leg: ratchet and mark it like any open position
 
         # 4. still open: ratchet after the breach test
-        ratchet(after)
+        evaluate(after)
 
         # 5. mark to market at the bar's close
         u = pos.marker(close_time, bar_close)

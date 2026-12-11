@@ -171,7 +171,7 @@ Before any run starts, validate for every configured instrument and every `timef
 
 - rows exist in `cash` at that signal timeframe **and** at `5m`, covering `start_date`–`end_date`. Futures cells with `signal_source: continuous_future` read no `cash` rows, so this check is skipped for them. Their series needs `future_expiries` to reach past `end_date + roll_days_before_expiry`
 - for `options`/`futures` instruments (per `instrument_type`): rows exist in the derivative table covering the same range, and the relevant expiry table has entries covering the range. `futures_hedged` instruments check **both** derivative tables and **both** expiry tables (§7d). **Spot instruments check `cash` only** — no derivative-table or expiry-table validation applies
-- every signal timeframe is ≥ 1h
+- every signal timeframe is `1d` or a whole multiple of 5m
 - every `stop_check_timeframe` fits every signal timeframe in the grid (§4). This is checked with the config, before the database is opened
 - warm-up history before `start_date` (§11) is checked too, but a shortage is only a **warning** that delays the first eligible signal, never a failure
 
@@ -210,7 +210,7 @@ Lookup details:
 ### Timeframe
 
 - The signal timeframe is a **parameter-grid key** (`timeframe`, §10), so one config can test several timeframes per instrument (e.g. `[1h, 4h]`).
-- **Hard validation:** must be **1 hour or above** (`1h`, `2h`, `4h`, `1d`); the run aborts at startup otherwise.
+- **Validation:** `1d` or any `<N>m` / `<N>h` that is a whole multiple of the 5m base bars (`15m`, `30m`, `1h`, `90m`, `4h`), and a whole multiple of every `stop_check_timeframe` in the grid (§4). The run aborts at startup otherwise. Spellings are normalised (`60m` → `1h`). `cash` must hold candles under that `timeframe` label (§2).
 - Read from `cash` at that `timeframe`, filtered by `symbol`, unless the cell uses the continuous futures series (below).
 - Historical candles in `cash` are complete by construction, so there is no in-progress candle to drop (unlike a live feed).
 
@@ -258,6 +258,16 @@ Every entry signal is a candle close crossing a **trigger line** on the signal t
 | Filter on | `max(SMA, FILTER_SMA)` | `min(SMA, FILTER_SMA)` |
 
 With the filter on, a LONG needs the close above **both** SMAs and a SHORT needs it below **both**. The signal fires on the candle where that **becomes** true — whichever of the two SMAs is crossed second. Already being above both is not enough; it has to become true on that candle. With the filter off, both lines are the plain SMA: the original SMA-crossover strategy, unchanged.
+
+### Moving-average type — `ma_type`
+
+`ma_type: sma` (default) computes the trigger MA and the filter/slow MA as simple moving averages. `ema` computes both as exponential moving averages (TA-Lib `EMA`, seeded with the SMA of the first `period` closes). The key names stay `sma_period` and `long_sma_filter_period`. Everything that uses those lines (trigger lines, `close_below_fast_sma`, `close_below_slow_sma`) uses the chosen type. An EMA takes longer to settle than an SMA of the same period; warm-up (§11) is unchanged.
+
+### Entry mode — `entry_mode`
+
+`cross` (default) is the original rule above: the signal fires on the candle where the close **becomes** beyond the trigger line, with `re_entry_mode` governing re-entry after an exit.
+
+`state` is the TradingView "MR System" entry: while flat, every candle that closes beyond its trigger line (`close > long_line` for LONG, `close < short_line` for SHORT) is a signal, whether or not it just crossed. `re_entry_mode` does not apply. After an exit the strategy is flat from the exit onward, so the first candle that can signal is one that **completes after** the exit: its entry candle starts strictly after the exit. (With a close-based exit at an open, that candle is the one that starts at the exit.) A signal while a position is open is ignored, never a reversal. The gated-signal counters are not kept in this mode.
 
 ### Entry conditions
 
@@ -342,7 +352,20 @@ With the filter on, `strict_reset` after a LONG arms on a close below `max(SMA, 
 
 ---
 
-## 4. Exit — ATR Trailing Stop (Chandelier Exit)
+## 4. Exit
+
+`exit_rule` selects the exit; exactly one is active per cell. `trailing_atr` (default) is the stop described in the rest of this section. The other five are close-based and are described under "Exit rules" at the end of the section.
+
+| `exit_rule` | Exit when (LONG; SHORT is the mirror) | `exit_reason` |
+|---|---|---|
+| `trailing_atr` | a check-candle close is below the ATR trailing stop | `trailing_stop`, `open_gap` |
+| `close_below_prev_open` | `close < open` of the previous candle | `close_lt_prev_open` |
+| `open_below_prev_close` | `open < close` of the previous candle | `open_lt_prev_close` |
+| `close_below_slow_sma` | `close <` the slow MA (`long_sma_filter_period`) | `close_lt_slow_ma` |
+| `close_below_fast_sma` | `close <` the trigger MA (`sma_period`) | `close_lt_fast_ma` |
+| `ratchet_close` | `close <` the highest close since entry (lowest, for SHORT) | `close_stop` |
+
+### ATR trailing stop (Chandelier Exit)
 
 ### Formula
 
@@ -402,6 +425,20 @@ The bar series is the `5m` cash bars from `start_date` through `end_date`. A bar
 Example (`1h` signal, `5m` check): the 12:15 1h candle completes at 13:15 and moves a LONG stop from 98 to 100. The 13:10 bar closes at 99. That close is tested against 98, so there is no exit. The 13:15 bar closes at 99, and that is tested against 100: exit at 13:20.
 
 With `stop_check_timeframe: 15m` and a `1h` signal, only the closes of the 09:15–09:30, 09:30–09:45, … candles are tested. A 5m close beyond the stop inside a 15m candle does not exit if the candle closes back inside.
+
+### Exit rules (close-based)
+
+The five close-based rules are tested on each **completed signal candle** (`timeframe`), on the cash underlying, starting with the entry candle itself (its own close is the first one tested). A rule that fires does not exit at once: the exit **fills at the open of the next 5m bar** after the candle completes, i.e. at the start of the next signal candle, or at the next session's first bar when the candle is the date's last. That bar's open is the underlying price handed to the instrument, which prices the exit as for any other exit. If there is no next bar the position stays open at the end of the data. Force-close (§8) on the same bar wins.
+
+- `close_below_prev_open`: candle `i` fires when `close[i] < open[i-1]`.
+- `open_below_prev_close`: candle `i` fires when `open[i] < close[i-1]`. The rule is about the candle's own open, but the engine only acts when the candle completes, so the exit is **one candle later** than the gap itself. That matches the TradingView strategy, which cannot act on a bar's own open in a backtest.
+- `close_below_slow_sma`: `close[i] < slow_ma[i]`. The slow MA is the `long_sma_filter_period` MA, computed even when `enable_long_sma_filter` is false.
+- `close_below_fast_sma`: `close[i] < ma[i]`, the trigger MA.
+- `ratchet_close`: the entry candle's close is the stop. Each later candle either closes beyond it (fires) or moves the stop to its close if that is better. A close equal to the stop changes nothing. `final_trailing_stop` reports the stop at the exit.
+
+SHORT mirrors every comparison. NaN indicator values never fire.
+
+These rules have **no hard stop**: no `open_gap`, no intraday or check-candle test. A sharp intrabar move is only acted on at the next candle completion. `atr_period`, `atr_multiplier` and `stop_check_timeframe` do not affect them (§10 collapses them), except that `futures_hedged` with `hedge_mode: stop` still derives its hedge strike from `atr_period × atr_multiplier`. `initial_stop` is `NA`, and so is `final_trailing_stop` except under `ratchet_close`. A `roll_on_force_close` roll skips the `beyond_stop` test and carries the `ratchet_close` stop.
 
 ### Intraday data gaps — `max_data_gap_minutes`
 
@@ -645,9 +682,9 @@ Charges are those of each leg's own market (§9). Trade legs: `leg1_*` is the fu
 - **Force-close day:** start from `expiry − force_close_before_days_remain_expiry` and step back one day at a time while that date has no 5m data, but never before the entry date. A force-close day on a holiday therefore moves earlier.
 - **End of data:** if the force-close day is after the last date in the data, the step-back lands on the final trading day, so an options/futures position still open at the end is force-closed on the final bar with reason `force_close`. Spot has no expiry: a spot position still open at the end gets no trade row and is counted in the summary's `open_at_end`.
 
-### Roll after force-close — `roll_on_force_close` (futures only)
+### Roll after force-close — `roll_on_force_close` (futures and options)
 
-`roll_on_force_close` is a grid key for `futures` (default `false`). It follows the live bot's FC-3.
+`roll_on_force_close` is a grid key for `futures` and `options` (default `false`; not for `spot` or `futures_hedged`). It follows the live bot's FC-3. For options read "contract" as "expiry": the spread (or long option) is re-opened with the same structure in the next expiry, with strikes chosen from the underlying's close at the force-close bar as for any entry (§6).
 
 - **`false`**: after a force-close the strategy is flat until a fresh signal (§3).
 - **`true`**: straight after the force-close, a new position is opened in the **same direction** in the next contract, at the same moment: the force-close bar's close.
@@ -734,6 +771,9 @@ parameters:
 | `atr_period` | all | yes |
 | `atr_multiplier` | all | yes |
 | `stop_check_timeframe` | all | no, default `5m` (§4) |
+| `exit_rule` | all | no, default `trailing_atr`: `trailing_atr`, `close_below_prev_open`, `open_below_prev_close`, `close_below_slow_sma`, `close_below_fast_sma` or `ratchet_close` (§4) |
+| `ma_type` | all | no, default `sma`: `sma` or `ema` (§3) |
+| `entry_mode` | all | no, default `cross`: `cross` or `state` (§3) |
 | `days_to_expiry` | options, futures, futures_hedged | when any of those instruments is configured |
 | `force_close_before_days_remain_expiry` | options, futures, futures_hedged | when any of those instruments is configured |
 | `hedge_strikes_away` | options, credit/debit spreads | when any options instrument is configured and `spread_type` includes `credit` or `debit` |
@@ -744,7 +784,7 @@ parameters:
 | `signal_source` | futures | no, default `index`: `index` or `continuous_future` (§3) |
 | `roll_days_before_expiry` | futures, `continuous_future` only | no, default `8` calendar days (§3) |
 | `adjustment` | futures, `continuous_future` only | no, default `add`: `add` or `ratio` (§3) |
-| `roll_on_force_close` | futures | no, default `false` (§8). Every combination with `true` needs `force_close_before_days_remain_expiry` < `days_to_expiry` |
+| `roll_on_force_close` | futures, options | no, default `false` (§8). Every combination with `true` needs `force_close_before_days_remain_expiry` < `days_to_expiry` |
 | `enable_long_sma_filter` | all | no, default `false` (§3) |
 | `long_sma_filter_period` | all, only when the filter is on | no, default `50` (§3) |
 | `enable_long_positions` | all | no, default `true` (§3) |
@@ -753,7 +793,8 @@ parameters:
 ### Expansion rules
 
 - The grid expands **per instrument**, using only the keys that apply to it. Keys that don't apply are dropped and identical combinations collapse into one run, so `hedge_strikes_away: [2, 4]` doesn't run every futures or spot test twice.
-- `long_sma_filter_period` is dropped where the filter is off: `enable_long_sma_filter: [false, true]` × `long_sma_filter_period: [50, 200]` gives 3 runs (off, on-50, on-200), not 4.
+- `long_sma_filter_period` is dropped where the filter is off: `enable_long_sma_filter: [false, true]` × `long_sma_filter_period: [50, 200]` gives 3 runs (off, on-50, on-200), not 4. It is kept when `exit_rule` is `close_below_slow_sma`, which needs it either way.
+- Where `exit_rule` is not `trailing_atr`, no ATR stop runs, so `atr_period` and `atr_multiplier` collapse to their first listed value and `stop_check_timeframe` to `5m`: `exit_rule: [trailing_atr, ratchet_close]` × `atr_multiplier: [2, 3]` gives 3 runs, not 4. (`futures_hedged` with `hedge_mode: stop` keeps them, since the hedge strike uses them.)
 - Each `hedge_mode` keeps only its own value key: `hedge_otm_strikes` only for `strikes`, `hedge_otm_pct` only for `pct`, neither for `stop`. `hedge_mode: [strikes, pct, stop]` × `hedge_otm_strikes: [2, 4]` × `hedge_otm_pct: [1, 2]` gives 2 + 2 + 1 = 5 hedge variants, not 12.
 - `roll_days_before_expiry` and `adjustment` are dropped where `signal_source` is `index`: `signal_source: [index, continuous_future]` × `roll_days_before_expiry: [5, 8]` gives 3 runs, not 4.
 - A combination with both `enable_long_positions` and `enable_short_positions` false could never trade, so it is dropped. `enable_long_positions: [true, false]` × `enable_short_positions: [true, false]` gives 3 runs (both, long only, short only). A grid where every combination has both directions off is rejected.
@@ -764,15 +805,34 @@ parameters:
 
 ### `combo_id`
 
-Deterministic, built from the cell's applicable keys in a fixed order:
+Deterministic. It lists **every applicable parameter, defaults included**, in a fixed order, so the id alone says what ran. Tokens, in order (a token appears only for the instrument types it applies to):
 
-- options: `tf4h_sma7_atr24_mult3_dte14_hedge4_fcbd1`; with `spread_type: debit`, `_debit` after `hedge`: `tf4h_sma7_atr24_mult3_dte14_hedge4_debit_fcbd1`. `credit` adds nothing, so existing `combo_id`s are unchanged. With `spread_type: long_option`, `hedge_strikes_away` does not apply, so `hedge…` is dropped and `_longopt` takes its place: `tf4h_sma7_atr24_mult3_dte14_longopt_fcbd1`. A list of `hedge_strikes_away` values therefore gives one `long_option` cell, not one per value.
-- futures: `tf4h_sma7_atr24_mult3_dte14_fcbd1`. With `signal_source: continuous_future`, `_cf<roll_days_before_expiry>` after `dte`, plus `_ratio` for `adjustment: ratio`: `tf4h_sma7_atr24_mult3_dte14_cf8_fcbd1`, `…_dte14_cf8_ratio_fcbd1`. With `roll_on_force_close: true`, `_rollfc` after `fcbd`: `…_dte14_cf8_fcbd1_rollfc`. The defaults add nothing, so existing `combo_id`s are unchanged.
-- spot: `tf4h_sma7_atr24_mult3`
-- futures_hedged: `tf4h_sma7_atr24_mult3_dte14_fhs4_fcbd1` (`hedge_mode: strikes`, `hedge_otm_strikes: 4`), `…_dte14_fhp1.5_fcbd1` (`pct`, 1.5), `…_dte14_fhstop_fcbd1` (`stop`)
-- `stop_check_timeframe` other than `5m`: `_chk<tf>` after `mult`, e.g. `tf1h_sma7_atr24_mult3_chk15m_dte14_hedge4_fcbd1`. The default adds nothing, so existing `combo_id`s are unchanged. Spellings are normalised (`60m` → `1h`), so `[60m, 1h]` is one run.
-- filter on: `_lsma50` appended, e.g. `tf4h_sma7_atr24_mult3_lsma50`
-- one direction off: `_longonly` or `_shortonly` appended last, e.g. `tf4h_sma7_atr24_mult3_lsma50_longonly`. Both directions on adds nothing.
+| Token | Parameter | Types |
+|---|---|---|
+| `tf4h` | `timeframe` | all |
+| `sma7` | `sma_period` | all |
+| `atr24` `mult3` | `atr_period`, `atr_multiplier` | all; left out when `exit_rule` is not `trailing_atr` (no ATR stop runs), unless `hedge_mode: stop` |
+| `chk5m` | `stop_check_timeframe` (normalised: `60m` → `1h`) | all; left out with the ATR stop |
+| `dte14` | `days_to_expiry` | options, futures, futures_hedged |
+| `sigidx` or `cf8_add` / `cf8_ratio` | `signal_source` (`cf<roll_days_before_expiry>_<adjustment>` for `continuous_future`) | futures |
+| `hedge4` | `hedge_strikes_away` | options (not `long_option`) |
+| `credit` / `debit` / `longopt` | `spread_type` | options |
+| `fhs4` / `fhp1.5` / `fhstop` | `hedge_mode` + `hedge_otm_strikes` / `hedge_otm_pct` | futures_hedged |
+| `fcbd1` | `force_close_before_days_remain_expiry` | options, futures, futures_hedged |
+| `rollfc` / `norollfc` | `roll_on_force_close` | futures, options |
+| `lsma50` / `nolsma` | long-SMA filter on (with its period) / off | all |
+| `xatr` `xcpo` `xopc` `xcss50` `xcfs` `xrcs` | `exit_rule` (`xcss` carries the slow MA length) | all |
+| `masma` / `maema` | `ma_type` | all |
+| `entrycross` / `entrystate` | `entry_mode` | all |
+| `bothdir` / `longonly` / `shortonly` | `enable_long_positions`, `enable_short_positions` | all |
+
+Examples:
+
+- options: `tf4h_sma7_atr24_mult3_chk5m_dte14_hedge4_credit_fcbd1_nolsma_xatr_masma_entrycross_bothdir`. With `spread_type: long_option`, `hedge_strikes_away` does not apply, so `hedge…` is dropped: `…_dte14_longopt_fcbd1_…`. A list of `hedge_strikes_away` values therefore gives one `long_option` cell, not one per value.
+- futures: `tf4h_sma7_atr24_mult3_chk5m_dte14_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir`; continuous series: `…_dte14_cf8_ratio_fcbd1_rollfc_…`
+- spot: `tf4h_sma7_atr24_mult3_chk5m_nolsma_xatr_masma_entrycross_bothdir`
+- futures_hedged: `…_dte14_fhs4_fcbd1_…` (`hedge_mode: strikes`, 4), `…_fhp1.5_…` (`pct`), `…_fhstop_…` (`stop`)
+- close-based exit, EMA, state entry, long only, no ATR stop: `tf4h_sma7_nolsma_xcpo_maema_entrystate_longonly`
 
 Numbers use their shortest form (`3.0` → `3`, `2.5` → `2.5`). Two combinations that produce the same `combo_id` are rejected.
 
@@ -846,7 +906,7 @@ output/<run_id>/
 
 - `run_id` — run timestamp.
 - Instrument folders include the type (e.g. `NIFTY_options/`), so options, futures and spot on the same symbol can run in one config. Two instrument blocks with the same `symbol` and `instrument_type` are rejected.
-- `combo_id` — deterministic, built from the cell's applicable parameters (§10), e.g. `tf4h_sma14_atr24_mult3_dte20_hedge4_fcbd1`.
+- `combo_id` — deterministic, built from the cell's applicable parameters (§10), e.g. `tf4h_sma14_atr24_mult3_chk5m_dte20_hedge4_credit_fcbd1_nolsma_xatr_masma_entrycross_bothdir`.
 
 ### `trades.csv`
 
@@ -1011,5 +1071,6 @@ v1 matches the original engine (`backtesting-sma`) except for:
 15. **Futures + option hedge (§7d)** — new `futures_hedged` instrument type and grid keys `hedge_mode`, `hedge_otm_strikes` and `hedge_otm_pct`. `run_config.csv` gains those three columns (`NA` for the other types); every other type's trades, `combo_id`s and costs are unchanged.
 16. **Long option (§6, §7c, §10)** — new `spread_type` value `long_option`: a LONG buys the ATM call, a SHORT buys the ATM put, with margin equal to the premium paid. `hedge_strikes_away` is not used by these cells and is no longer required when `long_option` is the only `spread_type`. `run_config.csv` gains a `spread_type` column (`NA` for non-options types); trades, `combo_id`s and costs of every other cell are unchanged.
 17. **Continuous futures signals and roll after force-close (§3, §8, §10, §12)** — new futures-only grid keys. `signal_source: continuous_future` takes signals, the ATR stop and the stop checks from a continuous series stitched from the futures contracts (calendar roll `roll_days_before_expiry` before expiry, `add` or `ratio` adjustment, built in memory from 1-minute closes). `roll_on_force_close: true` re-enters the same direction in the next contract after a force-close, carrying the stop over. `trades.csv` gains an `entry_kind` column and `run_config.csv` gains the four keys (`NA` for other types). With the defaults (`index`, `false`), trades, `combo_id`s and costs of every cell are unchanged.
+18. **Exit rules, MA type, entry mode (§3, §4, §10)** — new grid keys `exit_rule`, `ma_type` and `entry_mode`, all for every instrument type, with defaults (`trailing_atr`, `sma`, `cross`) that reproduce the previous behaviour: trades, `combo_id`s and costs of existing configs are unchanged. `exit_rule` adds five close-based exits (from the TradingView "MR System" strategy). `ma_type: ema` switches both moving averages to EMAs. `entry_mode: state` enters whenever flat and the close is beyond the line, instead of waiting for a cross. `run_config.csv` gains `exit_rule`, `ma_type` and `entry_mode` columns.
 
 **Checking v1 against the original:** up to commit `df42513` (changes 1–10), with sizing off, the filter off, `strict_reset` and the same parameters, options and futures trade logs matched the original trade for trade: same entries, exits, prices, P&L and costs. The original was run with one combo per config (change 8), and spot was excluded because its sizing changed. Changes 11–13 alter exits and entries by design, so `tests/test_oracle.py` is now skipped. Each difference between `df42513` and the current engine on the real data was traced to one of changes 11–13 (see `docs/TESTING.md`).

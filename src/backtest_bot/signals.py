@@ -45,6 +45,28 @@ def detect_crosses(close: np.ndarray, long_line: np.ndarray,
     return out
 
 
+def detect_states(close: np.ndarray, long_line: np.ndarray,
+                  short_line: np.ndarray) -> list[Cross]:
+    """`entry_mode: state` (the Pine strategy's entry): every candle that closes
+    beyond its trigger line is a candidate, whether or not it just crossed.
+
+      LONG on t:  close[t] > long_line[t]
+      SHORT on t: close[t] < short_line[t]
+
+    The SignalBook only ever takes one while flat, so this is "enter whenever
+    flat and price is above (below) the line". A candle on the final index is
+    dropped (no entry candle). NaN lines never match.
+    """
+    n = len(close)
+    out: list[Cross] = []
+    for i in range(n - 1):
+        if close[i] > long_line[i]:
+            out.append(Cross(LONG, i))
+        elif close[i] < short_line[i]:
+            out.append(Cross(SHORT, i))
+    return out
+
+
 @dataclass(frozen=True)
 class Signal:
     direction: str
@@ -67,14 +89,17 @@ class SignalBook:
 
     def __init__(self, candles: Candles, ind: Indicators, warmup: int,
                  start_ts: datetime, re_entry_mode: str,
-                 enable_long: bool = True, enable_short: bool = True):
+                 enable_long: bool = True, enable_short: bool = True,
+                 entry_mode: str = "cross"):
         self.c = candles
         self.ind = ind
         self.warmup = warmup
         self.start_ts = start_ts
         self.mode = re_entry_mode
         self.enable = {LONG: enable_long, SHORT: enable_short}
-        self.crosses = detect_crosses(candles.close, ind.long_line, ind.short_line)
+        self.state_entry = entry_mode == "state"
+        detect = detect_states if self.state_entry else detect_crosses
+        self.crosses = detect(candles.close, ind.long_line, ind.short_line)
         self._entry_ts = [candles.ts[x.index + 1] for x in self.crosses]
         self.armed = True
         self.watermark: datetime | None = None  # candidates need entry_ts > watermark
@@ -106,7 +131,8 @@ class SignalBook:
             entry_ts = self._entry_ts[k]
             self.watermark, self.at_exit = entry_ts, False
             if not self.enable[cross.direction]:
-                self.gated[cross.direction] += 1
+                if not self.state_entry:  # in state mode every candle would count
+                    self.gated[cross.direction] += 1
                 continue
             return Signal(
                 direction=cross.direction,
@@ -131,6 +157,13 @@ class SignalBook:
         """Candidates after an exit need entry_ts >= exit_ts. Equality is allowed
         only for a cross that completes at exit_ts: the live bot tests the stop
         before it evaluates a signal candle ending at the same moment."""
+        if self.state_entry:
+            # The strategy is flat from the exit: the first candle that can signal
+            # is one that completes after it, so entry_ts must be strictly later.
+            if self.watermark is None or exit_ts > self.watermark:
+                self.watermark, self.at_exit = exit_ts, False
+            self.armed = True
+            return
         if self.watermark is None or exit_ts > self.watermark:
             self.watermark, self.at_exit = exit_ts, True
         if self.mode == "immediate":

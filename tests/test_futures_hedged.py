@@ -162,9 +162,9 @@ def test_grid_mode_values_collapse_and_combo_ids():
         "hedge_mode": ["strikes", "pct", "stop"], "hedge_otm_strikes": [2, 4],
         "hedge_otm_pct": [1, 2.5]}))
     ids = [c.combo_id for c in expand_grid(cfg)]
-    base = "tf4h_sma2_atr1_mult1_dte7"
-    assert ids == [f"{base}_fhs2_fcbd1", f"{base}_fhs4_fcbd1", f"{base}_fhp1_fcbd1",
-                   f"{base}_fhp2.5_fcbd1", f"{base}_fhstop_fcbd1"]
+    base = "tf4h_sma2_atr1_mult1_chk5m_dte7"
+    tail = "_nolsma_xatr_masma_entrycross_bothdir"
+    assert ids == [f"{base}_{m}_fcbd1{tail}" for m in ("fhs2", "fhs4", "fhp1", "fhp2.5", "fhstop")]
 
 
 def test_hedge_keys_do_not_touch_other_types():
@@ -174,8 +174,8 @@ def test_hedge_keys_do_not_touch_other_types():
         "hedge_mode": ["strikes", "stop"], "hedge_otm_strikes": [2, 4]},
         instrument_list=[fut, opt]))
     ids = [c.combo_id for c in expand_grid(cfg)]
-    assert ids == ["tf4h_sma2_atr1_mult1_dte7_fcbd1",
-                   "tf4h_sma2_atr1_mult1_dte7_hedge1_fcbd1"]
+    assert ids == ["tf4h_sma2_atr1_mult1_chk5m_dte7_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir",
+                   "tf4h_sma2_atr1_mult1_chk5m_dte7_hedge1_credit_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir"]
 
 
 @pytest.mark.parametrize("params, needle", [

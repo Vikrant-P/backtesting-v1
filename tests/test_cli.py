@@ -40,7 +40,7 @@ def test_full_run_writes_the_tree(tmp_path, db):
     assert r.returncode == 0, r.stderr
     root = next((tmp_path / "out").iterdir())
     assert f"output: {root}" in r.stdout
-    cell = root / "NIFTY_futures" / "001_tf4h_sma2_atr1_mult1_dte7_fcbd1"
+    cell = root / "NIFTY_futures" / "001_tf4h_sma2_atr1_mult1_chk5m_dte7_sigidx_fcbd1_norollfc_nolsma_xatr_masma_entrycross_bothdir"
     trades = read(cell / "trades.csv")
     assert list(trades[0]) == TRADE_COLUMNS
     t = trades[0]
