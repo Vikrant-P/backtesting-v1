@@ -52,9 +52,12 @@ Each key takes one value or a list. The engine runs every combination.
 | `sma_period` | all | yes |
 | `atr_period` | all | yes |
 | `atr_multiplier` | all | yes |
-| `exit_rule` | all | no (`trailing_atr`): `trailing_atr`, `close_below_prev_open`, `open_below_prev_close`, `close_below_slow_sma`, `close_below_fast_sma` or `ratchet_close`. The close-based rules are tested per completed signal candle and fill at the next 5m open, with no hard stop (spec §4) |
+| `exit_rule` | all | no (`trailing_atr`): `trailing_atr`, `close_below_prev_open`, `open_below_prev_close`, `close_below_slow_sma`, `close_below_fast_sma`, `ratchet_close` or `ratchet_low`. The close-based rules are ratcheting stops (the level only moves in the trade's favour), tested per completed signal candle and filled at the next 5m open, with no hard stop (spec §4) |
 | `ma_type` | all | no (`sma`): `sma` or `ema`, for the trigger MA and the filter/slow MA (spec §3) |
 | `entry_mode` | all | no (`cross`): `cross` waits for the close to cross the line; `state` enters whenever flat and the close is beyond it, like the TradingView strategy (spec §3) |
+| `use_momentum_filter` | all | no (`false`): `true` also requires the last `momentum_points` candles (signal candle included) to be rising for a LONG, falling for a SHORT (spec §3) |
+| `momentum_points` | all | no (`3`): 2 to 10; used only when the filter is on |
+| `momentum_method` | all | no (`strict_closes`): `strict_closes`, `net_closes` or `highs_lows`; used only when the filter is on |
 | `stop_check_timeframe` | all | no (`5m`): the candle whose close is tested against the stop, `<N>m` or `<N>h`. A multiple of 5m; `timeframe` must be a whole multiple of it |
 | `days_to_expiry` | options, futures, futures_hedged | when one of those instruments is configured |
 | `force_close_before_days_remain_expiry` | options, futures, futures_hedged | as above |
@@ -87,7 +90,7 @@ Each key takes one value or a list. The engine runs every combination.
 - Grid keys that no configured instrument uses are ignored.
 - `backtest-bot run CONFIG --dry-run` prints the number of cells per instrument without running anything.
 
-`combo_id` lists every applicable parameter, defaults included, in a fixed order, so the id shows what ran, e.g. `tf4h_sma7_atr24_mult3_chk5m_dte14_hedge4_credit_fcbd1_nolsma_xatr_masma_entrycross_bothdir` (options). Tokens: `tf` `sma` `atr` `mult` `chk` (stop-check timeframe) `dte` `sigidx`/`cf<days>_add|ratio` `hedge` `credit|debit|longopt` `fhs`/`fhp`/`fhstop` `fcbd` `rollfc|norollfc` `lsma<N>|nolsma` `xatr|xcpo|xopc|xcss<N>|xcfs|xrcs` `masma|maema` `entrycross|entrystate` `bothdir|longonly|shortonly`. The ATR tokens are left out when `exit_rule` is not `trailing_atr`. See the spec (§10) for the full table.
+`combo_id` lists every applicable parameter, defaults included, in a fixed order, so the id shows what ran, e.g. `tf4h_sma7_atr24_mult3_chk5m_dte14_hedge4_credit_fcbd1_nolsma_xatr_masma_entrycross_bothdir` (options). Tokens: `tf` `sma` `atr` `mult` `chk` (stop-check timeframe) `dte` `sigidx`/`cf<days>_add|ratio` `hedge` `credit|debit|longopt` `fhs`/`fhp`/`fhstop` `fcbd` `rollfc|norollfc` `lsma<N>|nolsma` `xatr|xcpo|xopc|xcss<N>|xcfs|xrcs|xrls` `masma|maema` `entrycross|entrystate` `mom<N>sc|nc|hl` (only when the momentum filter is on) `bothdir|longonly|shortonly`. The ATR tokens are left out when `exit_rule` is not `trailing_atr`. See the spec (§10) for the full table.
 
 ## Startup data validation
 

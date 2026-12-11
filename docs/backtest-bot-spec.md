@@ -269,6 +269,18 @@ With the filter on, a LONG needs the close above **both** SMAs and a SHORT needs
 
 `state` is the TradingView "MR System" entry: while flat, every candle that closes beyond its trigger line (`close > long_line` for LONG, `close < short_line` for SHORT) is a signal, whether or not it just crossed. `re_entry_mode` does not apply. After an exit the strategy is flat from the exit onward, so the first candle that can signal is one that **completes after** the exit: its entry candle starts strictly after the exit. (With a close-based exit at an open, that candle is the one that starts at the exit.) A signal while a position is open is ignored, never a reversal. The gated-signal counters are not kept in this mode.
 
+### Momentum filter — `use_momentum_filter`, `momentum_points`, `momentum_method`
+
+Off by default. When on, a signal also needs the last `momentum_points` candles (N, 2 to 10) to be moving in the trade's direction: rising for a LONG, falling for a SHORT. It is read on the **signal candle**, so the last point is the signal candle itself (the candle right before the entry candle): no look-ahead.
+
+| `momentum_method` | LONG needs (SHORT is the mirror) |
+|---|---|
+| `strict_closes` (default) | every close above the one before it: `close[i-2] < close[i-1] < close[i]` for N = 3 |
+| `net_closes` | `close[i] > close[i-N+1]`: only the ends of the window are compared |
+| `highs_lows` | every high **and** every low above the one before it (the strictest) |
+
+A candle with fewer than N points before it fails. It applies in both `entry_mode`s. A cross (or state candle) that fails the filter is simply not a signal: the candle-based re-entry arming of `strict_reset` is unaffected, so the next signal after the arming candle can still enter. `momentum_points` and `momentum_method` are only used when the filter is on (§10).
+
 ### Entry conditions
 
 | Direction | Condition | Options action | Futures action | Spot action |
@@ -354,7 +366,7 @@ With the filter on, `strict_reset` after a LONG arms on a close below `max(SMA, 
 
 ## 4. Exit
 
-`exit_rule` selects the exit; exactly one is active per cell. `trailing_atr` (default) is the stop described in the rest of this section. The other five are close-based and are described under "Exit rules" at the end of the section.
+`exit_rule` selects the exit; exactly one is active per cell. `trailing_atr` (default) is the stop described in the rest of this section. The other six are close-based and are described under "Exit rules" at the end of the section.
 
 | `exit_rule` | Exit when (LONG; SHORT is the mirror) | `exit_reason` |
 |---|---|---|
@@ -364,6 +376,7 @@ With the filter on, `strict_reset` after a LONG arms on a close below `max(SMA, 
 | `close_below_slow_sma` | `close <` the slow MA (`long_sma_filter_period`) | `close_lt_slow_ma` |
 | `close_below_fast_sma` | `close <` the trigger MA (`sma_period`) | `close_lt_fast_ma` |
 | `ratchet_close` | `close <` the highest close since entry (lowest, for SHORT) | `close_stop` |
+| `ratchet_low` | `close <` the highest candle low since entry (the lowest high, for SHORT) | `low_stop` |
 
 ### ATR trailing stop (Chandelier Exit)
 
@@ -428,17 +441,27 @@ With `stop_check_timeframe: 15m` and a `1h` signal, only the closes of the 09:15
 
 ### Exit rules (close-based)
 
-The five close-based rules are tested on each **completed signal candle** (`timeframe`), on the cash underlying, starting with the entry candle itself (its own close is the first one tested). A rule that fires does not exit at once: the exit **fills at the open of the next 5m bar** after the candle completes, i.e. at the start of the next signal candle, or at the next session's first bar when the candle is the date's last. That bar's open is the underlying price handed to the instrument, which prices the exit as for any other exit. If there is no next bar the position stays open at the end of the data. Force-close (§8) on the same bar wins.
+The six close-based rules are tested on each **completed signal candle** (`timeframe`), on the cash underlying, starting with the entry candle itself (its own close is the first one tested). A rule that fires does not exit at once: the exit **fills at the open of the next 5m bar** after the candle completes, i.e. at the start of the next signal candle, or at the next session's first bar when the candle is the date's last. That bar's open is the underlying price handed to the instrument, which prices the exit as for any other exit. If there is no next bar the position stays open at the end of the data. Force-close (§8) on the same bar wins.
 
-- `close_below_prev_open`: candle `i` fires when `close[i] < open[i-1]`.
-- `open_below_prev_close`: candle `i` fires when `open[i] < close[i-1]`. The rule is about the candle's own open, but the engine only acts when the candle completes, so the exit is **one candle later** than the gap itself. That matches the TradingView strategy, which cannot act on a bar's own open in a backtest.
-- `close_below_slow_sma`: `close[i] < slow_ma[i]`. The slow MA is the `long_sma_filter_period` MA, computed even when `enable_long_sma_filter` is false.
-- `close_below_fast_sma`: `close[i] < ma[i]`, the trigger MA.
-- `ratchet_close`: the entry candle's close is the stop. Each later candle either closes beyond it (fires) or moves the stop to its close if that is better. A close equal to the stop changes nothing. `final_trailing_stop` reports the stop at the exit.
+**Ratcheting.** Every close-based rule is a ratcheting stop (the TradingView "MR System" variants 2 to 7). Each tested candle gives a **level**; the stop is the best level since entry (the highest for a LONG, the lowest for a SHORT), so it only ever moves in the trade's favour and a worse level is ignored. The first level is set by the entry candle. The stop is updated with the candle's level **first**, then the candle's test price is compared with the updated stop (strict: a tie does not fire). A NaN level changes nothing.
+
+| `exit_rule` | Level on candle `i` (LONG) | Test price | Fires when |
+|---|---|---|---|
+| `close_below_prev_open` | `open[i-1]` | `close[i]` | `close[i] < stop` |
+| `open_below_prev_close` | `close[i-1]` | `open[i]` | `open[i] < stop` |
+| `close_below_slow_sma` | `slow_ma[i]` | `close[i]` | `close[i] < stop` |
+| `close_below_fast_sma` | `ma[i]` | `close[i]` | `close[i] < stop` |
+| `ratchet_close` | `close[i]` | `close[i]` | `close[i] < stop` |
+| `ratchet_low` | `low[i]` (SHORT: `high[i]`) | `close[i]` | `close[i] < stop` |
+
+- `open_below_prev_close`: the rule is about the candle's own open, but the engine only acts when the candle completes, so the exit is **one candle later** than the gap itself. That matches the TradingView strategy, which cannot act on a bar's own open in a backtest.
+- `close_below_slow_sma`: the slow MA is the `long_sma_filter_period` MA, computed even when `enable_long_sma_filter` is false. `close_below_fast_sma` uses the trigger MA.
+- `ratchet_close`: the stop is the highest close since entry. `ratchet_low`: the stop is the highest low since entry; a candle that wicks below the stop but closes above it changes nothing.
+- `final_trailing_stop` reports the stop at the exit for every close-based rule.
 
 SHORT mirrors every comparison. NaN indicator values never fire.
 
-These rules have **no hard stop**: no `open_gap`, no intraday or check-candle test. A sharp intrabar move is only acted on at the next candle completion. `atr_period`, `atr_multiplier` and `stop_check_timeframe` do not affect them (§10 collapses them), except that `futures_hedged` with `hedge_mode: stop` still derives its hedge strike from `atr_period × atr_multiplier`. `initial_stop` is `NA`, and so is `final_trailing_stop` except under `ratchet_close`. A `roll_on_force_close` roll skips the `beyond_stop` test and carries the `ratchet_close` stop.
+These rules have **no hard stop**: no `open_gap`, no intraday or check-candle test. A sharp intrabar move is only acted on at the next candle completion. `atr_period`, `atr_multiplier` and `stop_check_timeframe` do not affect them (§10 collapses them), except that `futures_hedged` with `hedge_mode: stop` still derives its hedge strike from `atr_period × atr_multiplier`. `initial_stop` is `NA`. A `roll_on_force_close` roll skips the `beyond_stop` test and carries the close-based stop.
 
 ### Intraday data gaps — `max_data_gap_minutes`
 
@@ -771,9 +794,12 @@ parameters:
 | `atr_period` | all | yes |
 | `atr_multiplier` | all | yes |
 | `stop_check_timeframe` | all | no, default `5m` (§4) |
-| `exit_rule` | all | no, default `trailing_atr`: `trailing_atr`, `close_below_prev_open`, `open_below_prev_close`, `close_below_slow_sma`, `close_below_fast_sma` or `ratchet_close` (§4) |
+| `exit_rule` | all | no, default `trailing_atr`: `trailing_atr`, `close_below_prev_open`, `open_below_prev_close`, `close_below_slow_sma`, `close_below_fast_sma`, `ratchet_close` or `ratchet_low` (§4) |
 | `ma_type` | all | no, default `sma`: `sma` or `ema` (§3) |
 | `entry_mode` | all | no, default `cross`: `cross` or `state` (§3) |
+| `use_momentum_filter` | all | no, default `false` (§3) |
+| `momentum_points` | all | no, default `3`: an integer from 2 to 10; used only when the filter is on (§3) |
+| `momentum_method` | all | no, default `strict_closes`: `strict_closes`, `net_closes` or `highs_lows`; used only when the filter is on (§3) |
 | `days_to_expiry` | options, futures, futures_hedged | when any of those instruments is configured |
 | `force_close_before_days_remain_expiry` | options, futures, futures_hedged | when any of those instruments is configured |
 | `hedge_strikes_away` | options, credit/debit spreads | when any options instrument is configured and `spread_type` includes `credit` or `debit` |
@@ -794,6 +820,7 @@ parameters:
 
 - The grid expands **per instrument**, using only the keys that apply to it. Keys that don't apply are dropped and identical combinations collapse into one run, so `hedge_strikes_away: [2, 4]` doesn't run every futures or spot test twice.
 - `long_sma_filter_period` is dropped where the filter is off: `enable_long_sma_filter: [false, true]` × `long_sma_filter_period: [50, 200]` gives 3 runs (off, on-50, on-200), not 4. It is kept when `exit_rule` is `close_below_slow_sma`, which needs it either way.
+- `momentum_points` and `momentum_method` are dropped where `use_momentum_filter` is false: `use_momentum_filter: [false, true]` × `momentum_points: [3, 5]` gives 3 runs (off, on-3, on-5), not 4.
 - Where `exit_rule` is not `trailing_atr`, no ATR stop runs, so `atr_period` and `atr_multiplier` collapse to their first listed value and `stop_check_timeframe` to `5m`: `exit_rule: [trailing_atr, ratchet_close]` × `atr_multiplier: [2, 3]` gives 3 runs, not 4. (`futures_hedged` with `hedge_mode: stop` keeps them, since the hedge strike uses them.)
 - Each `hedge_mode` keeps only its own value key: `hedge_otm_strikes` only for `strikes`, `hedge_otm_pct` only for `pct`, neither for `stop`. `hedge_mode: [strikes, pct, stop]` × `hedge_otm_strikes: [2, 4]` × `hedge_otm_pct: [1, 2]` gives 2 + 2 + 1 = 5 hedge variants, not 12.
 - `roll_days_before_expiry` and `adjustment` are dropped where `signal_source` is `index`: `signal_source: [index, continuous_future]` × `roll_days_before_expiry: [5, 8]` gives 3 runs, not 4.
@@ -821,9 +848,10 @@ Deterministic. It lists **every applicable parameter, defaults included**, in a 
 | `fcbd1` | `force_close_before_days_remain_expiry` | options, futures, futures_hedged |
 | `rollfc` / `norollfc` | `roll_on_force_close` | futures, options |
 | `lsma50` / `nolsma` | long-SMA filter on (with its period) / off | all |
-| `xatr` `xcpo` `xopc` `xcss50` `xcfs` `xrcs` | `exit_rule` (`xcss` carries the slow MA length) | all |
+| `xatr` `xcpo` `xopc` `xcss50` `xcfs` `xrcs` `xrls` | `exit_rule` (`xcss` carries the slow MA length) | all |
 | `masma` / `maema` | `ma_type` | all |
 | `entrycross` / `entrystate` | `entry_mode` | all |
+| `mom3sc` / `mom5nc` / `mom3hl` | momentum filter on: `momentum_points` + `sc` (`strict_closes`), `nc` (`net_closes`) or `hl` (`highs_lows`). No token when the filter is off | all |
 | `bothdir` / `longonly` / `shortonly` | `enable_long_positions`, `enable_short_positions` | all |
 
 Examples:
@@ -1072,5 +1100,6 @@ v1 matches the original engine (`backtesting-sma`) except for:
 16. **Long option (§6, §7c, §10)** — new `spread_type` value `long_option`: a LONG buys the ATM call, a SHORT buys the ATM put, with margin equal to the premium paid. `hedge_strikes_away` is not used by these cells and is no longer required when `long_option` is the only `spread_type`. `run_config.csv` gains a `spread_type` column (`NA` for non-options types); trades, `combo_id`s and costs of every other cell are unchanged.
 17. **Continuous futures signals and roll after force-close (§3, §8, §10, §12)** — new futures-only grid keys. `signal_source: continuous_future` takes signals, the ATR stop and the stop checks from a continuous series stitched from the futures contracts (calendar roll `roll_days_before_expiry` before expiry, `add` or `ratio` adjustment, built in memory from 1-minute closes). `roll_on_force_close: true` re-enters the same direction in the next contract after a force-close, carrying the stop over. `trades.csv` gains an `entry_kind` column and `run_config.csv` gains the four keys (`NA` for other types). With the defaults (`index`, `false`), trades, `combo_id`s and costs of every cell are unchanged.
 18. **Exit rules, MA type, entry mode (§3, §4, §10)** — new grid keys `exit_rule`, `ma_type` and `entry_mode`, all for every instrument type, with defaults (`trailing_atr`, `sma`, `cross`) that reproduce the previous behaviour: trades, `combo_id`s and costs of existing configs are unchanged. `exit_rule` adds five close-based exits (from the TradingView "MR System" strategy). `ma_type: ema` switches both moving averages to EMAs. `entry_mode: state` enters whenever flat and the close is beyond the line, instead of waiting for a cross. `run_config.csv` gains `exit_rule`, `ma_type` and `entry_mode` columns.
+19. **Ratcheting close-based exits, `ratchet_low`, momentum filter (§3, §4, §10)** — all from the TradingView "MR System" strategy. (a) `exit_rule: ratchet_low` is new. (b) **Behaviour change:** `close_below_prev_open`, `open_below_prev_close`, `close_below_slow_sma` and `close_below_fast_sma` are now ratcheting stops, like the TradingView variants 2 to 5: the stop is the best level since entry instead of the latest candle's own level, so these four exit as early or earlier than before and their results differ from earlier runs (same `combo_id`s). `final_trailing_stop` is now reported for all close-based rules. (c) New grid keys `use_momentum_filter`, `momentum_points`, `momentum_method`; with the default (off) trades are unchanged and `combo_id`s are unchanged (the `mom…` token appears only when the filter is on). `run_config.csv` gains the three columns.
 
 **Checking v1 against the original:** up to commit `df42513` (changes 1–10), with sizing off, the filter off, `strict_reset` and the same parameters, options and futures trade logs matched the original trade for trade: same entries, exits, prices, P&L and costs. The original was run with one combo per config (change 8), and spot was excluded because its sizing changed. Changes 11–13 alter exits and entries by design, so `tests/test_oracle.py` is now skipped. Each difference between `df42513` and the current engine on the real data was traced to one of changes 11–13 (see `docs/TESTING.md`).

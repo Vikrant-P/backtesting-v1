@@ -50,7 +50,8 @@ RULE_REASONS = {"close_below_prev_open": "close_lt_prev_open",
                 "open_below_prev_close": "open_lt_prev_close",
                 "close_below_slow_sma": "close_lt_slow_ma",
                 "close_below_fast_sma": "close_lt_fast_ma",
-                "ratchet_close": "close_stop"}
+                "ratchet_close": "close_stop",
+                "ratchet_low": "low_stop"}
 BEYOND_STOP = "beyond_stop"        # a roll skipped: the price is beyond the carried stop
 
 SIGNAL = "signal"                  # entry_kind: opened by a signal
@@ -112,7 +113,7 @@ class _Position:
     force_close_day: date | None
     marker: Marker
     pending_exit: str | None = None  # close-based rules: exit at the next bar's open
-    close_stop: float | None = None  # ratchet_close: the highest (lowest) close so far
+    exit_stop: float | None = None   # close-based rules: the best level so far (highest for a LONG)
     marks: list[tuple[datetime, float]] = field(default_factory=list)
     worst: float | None = None
     hh: float | None = None
@@ -205,7 +206,8 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
     ind = compute_indicators(candles, p)
     book = SignalBook(candles, ind, p.warmup_candles,
                       datetime.combine(cfg.start_date, time.min), cfg.re_entry_mode,
-                      p.enable_long_positions, p.enable_short_positions, p.entry_mode)
+                      p.enable_long_positions, p.enable_short_positions, p.entry_mode,
+                      (p.momentum_points, p.momentum_method) if p.use_momentum_filter else None)
     account = Account(inst.starting_capital)
     realised = inst.starting_capital          # equity after the last filled trade
     mtm_curve: list[tuple[datetime | None, float]] = [(None, realised)]
@@ -255,7 +257,7 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
         row = TradeRow(sig.direction, pos.rolled_at if rolled else sig.entry_ts,
                        pos.rolled_ref if rolled else sig.entry_ref_price, reason,
                        exit_ts=exit_ts, initial_stop=pos.initial_stop,
-                       final_trailing_stop=pos.stop if atr_mode else pos.close_stop,
+                       final_trailing_stop=pos.stop if atr_mode else pos.exit_stop,
                        fill=fill, lots=pos.lots,
                        quantity=pos.quantity, margin_required=pos.margin_required,
                        equity_at_entry=pos.equity_at_entry,
@@ -312,7 +314,7 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
         until = datetime.combine(fc_day + timedelta(days=1), time.min)
         marker = vehicle.marker(fill, d, quantity, ts, until)
         return _Position(sig, fill, lots, quantity, lots * fill.margin_per_lot, realised,
-                         old.stop, old.stop, fc_day, marker, close_stop=old.close_stop,
+                         old.stop, old.stop, fc_day, marker, exit_stop=old.exit_stop,
                          hh=old.hh, ll=old.ll, rolled_at=ts, rolled_ref=price)
 
     def ratchet(due: list[int]) -> None:
@@ -345,24 +347,28 @@ def run_cell(cfg: RunConfig, cell: Cell, candles: Candles, bars: Candles,
                 continue
             long = pos.signal.direction == LONG
             close_i = float(candles.close[i])
+            test = close_i
             if rule == "close_below_prev_open":
-                ref = float(candles.open[i - 1])
-                hit = close_i < ref if long else close_i > ref
+                level = float(candles.open[i - 1])
             elif rule == "open_below_prev_close":
-                o, ref = float(candles.open[i]), float(candles.close[i - 1])
-                hit = o < ref if long else o > ref
-            elif rule in ("close_below_slow_sma", "close_below_fast_sma"):
-                line = ind.slow_ma if rule == "close_below_slow_sma" else ind.sma
-                ref = float(line[i])
-                hit = close_i < ref if long else close_i > ref
-            else:  # ratchet_close
-                if pos.close_stop is None:
-                    pos.close_stop, hit = close_i, False
+                level, test = float(candles.close[i - 1]), float(candles.open[i])
+            elif rule == "close_below_slow_sma":
+                level = float(ind.slow_ma[i])
+            elif rule == "close_below_fast_sma":
+                level = float(ind.sma[i])
+            elif rule == "ratchet_close":
+                level = close_i
+            else:  # ratchet_low
+                level = float(candles.low[i] if long else candles.high[i])
+            # The stop only moves in the trade's favour; a NaN level changes nothing.
+            if level == level:
+                if pos.exit_stop is None:
+                    pos.exit_stop = level
                 else:
-                    hit = (close_i < pos.close_stop if long else close_i > pos.close_stop)
-                    if not hit:
-                        pos.close_stop = (max(pos.close_stop, close_i) if long
-                                          else min(pos.close_stop, close_i))
+                    pos.exit_stop = (max(pos.exit_stop, level) if long
+                                     else min(pos.exit_stop, level))
+            hit = pos.exit_stop is not None and (
+                test < pos.exit_stop if long else test > pos.exit_stop)
             if hit:
                 pos.pending_exit = RULE_REASONS[rule]
 

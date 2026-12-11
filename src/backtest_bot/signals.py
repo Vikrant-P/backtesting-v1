@@ -24,8 +24,47 @@ class Cross:
     index: int  # the crossover candle; entry is index + 1
 
 
+def _rising(x: np.ndarray, n: int) -> np.ndarray:
+    """out[i]: x[i-n+2..i] each above the value before it (n points, n-1 steps);
+    False until n points exist."""
+    up = np.zeros(len(x), dtype=bool)
+    up[1:] = x[1:] > x[:-1]
+    out = np.zeros(len(x), dtype=bool)
+    for i in range(n - 1, len(x)):
+        out[i] = up[i - n + 2:i + 1].all()
+    return out
+
+
+def momentum_masks(candles: Candles, points: int,
+                   method: str) -> tuple[np.ndarray, np.ndarray]:
+    """The optional momentum filter (spec §3): per candle `i`, is the move over the
+    last `points` candles (the signal candle `i` is the last point) rising / falling?
+
+      strict_closes  every close beyond the one before it
+      net_closes     close[i] beyond close[i - points + 1]
+      highs_lows     every high AND every low beyond the one before it
+
+    Returns (rising, falling); NaN compares False, and candles with fewer than
+    `points` points before them are False.
+    """
+    c, h, l = candles.close, candles.high, candles.low
+    n = len(c)
+    if method == "net_closes":
+        rising, falling = np.zeros(n, dtype=bool), np.zeros(n, dtype=bool)
+        if n >= points:
+            rising[points - 1:] = c[points - 1:] > c[:n - points + 1]
+            falling[points - 1:] = c[points - 1:] < c[:n - points + 1]
+        return rising, falling
+    if method == "strict_closes":
+        return _rising(c, points), _rising(-c, points)
+    return (_rising(h, points) & _rising(l, points),
+            _rising(-h, points) & _rising(-l, points))
+
+
 def detect_crosses(close: np.ndarray, long_line: np.ndarray,
-                   short_line: np.ndarray) -> list[Cross]:
+                   short_line: np.ndarray,
+                   rising: np.ndarray | None = None,
+                   falling: np.ndarray | None = None) -> list[Cross]:
     """The live bot's `sma_cross` rule (spec §3):
 
       LONG on t:  close[t-1] <= long_line[t-1]  and close[t] > long_line[t]
@@ -33,20 +72,26 @@ def detect_crosses(close: np.ndarray, long_line: np.ndarray,
 
     A close exactly on the line counts as "not above" / "not below". Both line
     values must be non-NaN (NaN comparisons are False, so this holds by itself).
-    A cross on the final candle is dropped (no entry candle).
+    A cross on the final candle is dropped (no entry candle). With the momentum
+    filter on (`rising`/`falling` masks), a cross that fails it is simply not a
+    candidate: it never touches the re-entry arming, which is candle-based.
     """
     n = len(close)
     out: list[Cross] = []
     for i in range(1, n - 1):  # n - 1: no cross on the last candle
         if close[i - 1] <= long_line[i - 1] and close[i] > long_line[i]:
-            out.append(Cross(LONG, i))
+            if rising is None or rising[i]:
+                out.append(Cross(LONG, i))
         elif close[i - 1] >= short_line[i - 1] and close[i] < short_line[i]:
-            out.append(Cross(SHORT, i))
+            if falling is None or falling[i]:
+                out.append(Cross(SHORT, i))
     return out
 
 
 def detect_states(close: np.ndarray, long_line: np.ndarray,
-                  short_line: np.ndarray) -> list[Cross]:
+                  short_line: np.ndarray,
+                  rising: np.ndarray | None = None,
+                  falling: np.ndarray | None = None) -> list[Cross]:
     """`entry_mode: state` (the Pine strategy's entry): every candle that closes
     beyond its trigger line is a candidate, whether or not it just crossed.
 
@@ -55,15 +100,18 @@ def detect_states(close: np.ndarray, long_line: np.ndarray,
 
     The SignalBook only ever takes one while flat, so this is "enter whenever
     flat and price is above (below) the line". A candle on the final index is
-    dropped (no entry candle). NaN lines never match.
+    dropped (no entry candle). NaN lines never match. `rising`/`falling` are the
+    optional momentum masks (see `detect_crosses`).
     """
     n = len(close)
     out: list[Cross] = []
     for i in range(n - 1):
         if close[i] > long_line[i]:
-            out.append(Cross(LONG, i))
+            if rising is None or rising[i]:
+                out.append(Cross(LONG, i))
         elif close[i] < short_line[i]:
-            out.append(Cross(SHORT, i))
+            if falling is None or falling[i]:
+                out.append(Cross(SHORT, i))
     return out
 
 
@@ -90,7 +138,8 @@ class SignalBook:
     def __init__(self, candles: Candles, ind: Indicators, warmup: int,
                  start_ts: datetime, re_entry_mode: str,
                  enable_long: bool = True, enable_short: bool = True,
-                 entry_mode: str = "cross"):
+                 entry_mode: str = "cross",
+                 momentum: tuple[int, str] | None = None):
         self.c = candles
         self.ind = ind
         self.warmup = warmup
@@ -99,7 +148,9 @@ class SignalBook:
         self.enable = {LONG: enable_long, SHORT: enable_short}
         self.state_entry = entry_mode == "state"
         detect = detect_states if self.state_entry else detect_crosses
-        self.crosses = detect(candles.close, ind.long_line, ind.short_line)
+        masks = (momentum_masks(candles, *momentum) if momentum is not None
+                 else (None, None))
+        self.crosses = detect(candles.close, ind.long_line, ind.short_line, *masks)
         self._entry_ts = [candles.ts[x.index + 1] for x in self.crosses]
         self.armed = True
         self.watermark: datetime | None = None  # candidates need entry_ts > watermark

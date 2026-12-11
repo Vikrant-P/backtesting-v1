@@ -35,7 +35,8 @@ DEFAULT_EXIT_RULE = "trailing_atr"
 # combo_id tag per exit rule
 EXIT_RULE_TAGS = {"trailing_atr": "xatr", "close_below_prev_open": "xcpo", "open_below_prev_close": "xopc",
                   "close_below_slow_sma": "xcss", "close_below_fast_sma": "xcfs",
-                  "ratchet_close": "xrcs"}
+                  "ratchet_close": "xrcs", "ratchet_low": "xrls"}
+MOMENTUM_TAGS = {"strict_closes": "sc", "net_closes": "nc", "highs_lows": "hl"}
 DEFAULT_ROLL_DAYS = 8          # continuous futures: calendar days before expiry (bot DATA-10)
 _CHECK_TF = re.compile(r"([1-9][0-9]*)(m|h)")
 
@@ -263,9 +264,13 @@ class Parameters(BaseModel):
     enable_short_positions: _grid(bool) = True
     exit_rule: _grid(Literal["trailing_atr", "close_below_prev_open",
                              "open_below_prev_close", "close_below_slow_sma",
-                             "close_below_fast_sma", "ratchet_close"]) = DEFAULT_EXIT_RULE
+                             "close_below_fast_sma", "ratchet_close",
+                             "ratchet_low"]) = DEFAULT_EXIT_RULE
     ma_type: _grid(Literal["sma", "ema"]) = "sma"
     entry_mode: _grid(Literal["cross", "state"]) = "cross"
+    use_momentum_filter: _grid(bool) = False
+    momentum_points: _grid(Annotated[int, Field(ge=2, le=10)]) = 3
+    momentum_method: _grid(Literal["strict_closes", "net_closes", "highs_lows"]) = "strict_closes"
 
     @field_validator("*", mode="after")
     @classmethod
@@ -391,7 +396,8 @@ _GRID_KEYS = ("timeframe", "sma_period", "atr_period", "atr_multiplier",
               "force_close_before_days_remain_expiry", "roll_on_force_close",
               "enable_long_sma_filter", "long_sma_filter_period",
               "enable_long_positions", "enable_short_positions",
-              "exit_rule", "ma_type", "entry_mode")
+              "exit_rule", "ma_type", "entry_mode",
+              "use_momentum_filter", "momentum_points", "momentum_method")
 
 _FUTURES_HEDGE_KEYS = {"hedge_mode", "hedge_otm_strikes", "hedge_otm_pct"}
 _FUTURES_ONLY_KEYS = {"signal_source", "roll_days_before_expiry", "adjustment",
@@ -444,6 +450,9 @@ class Params:
     exit_rule: str = DEFAULT_EXIT_RULE               # trailing_atr or one of the close-based rules
     ma_type: str = "sma"                             # sma or ema (trigger and slow MA)
     entry_mode: str = "cross"                        # cross (SMA crossover) or state (price beyond the line while flat)
+    use_momentum_filter: bool = False                # entry also needs the last N points rising (LONG) / falling (SHORT)
+    momentum_points: int | None = None               # N (2-10), momentum filter only
+    momentum_method: str | None = None               # strict_closes, net_closes or highs_lows, momentum filter only
 
     @property
     def continuous(self) -> bool:
@@ -501,6 +510,8 @@ class Params:
         parts.append(tag)
         parts.append(f"ma{self.ma_type}")
         parts.append(f"entry{self.entry_mode}")
+        if self.use_momentum_filter:  # absent = off, so existing ids do not change
+            parts.append(f"mom{self.momentum_points}{MOMENTUM_TAGS[self.momentum_method]}")
         if not self.enable_short_positions:
             parts.append("longonly")
         elif not self.enable_long_positions:
@@ -552,6 +563,9 @@ def expand_grid(cfg: RunConfig) -> list[Cell]:
                 # the slow-MA exit still needs its period
                 if kv["exit_rule"] != "close_below_slow_sma":
                     kv["long_sma_filter_period"] = None
+            if not kv["use_momentum_filter"]:
+                # The momentum settings only matter when the filter is on.
+                kv["momentum_points"] = kv["momentum_method"] = None
             if kv["exit_rule"] != "trailing_atr":
                 # No ATR stop runs: its settings collapse (to the first grid value) so identical cells dedupe.
                 # futures_hedged hedge_mode=stop still reads atr_multiplier.

@@ -172,6 +172,16 @@ parameters:
                                    #           state = enter whenever flat and the close is beyond
                                    #           the line (the TradingView "MR System" entry), no
                                    #           crossover needed. [cross, state] compares them
+  use_momentum_filter: false       # [false]   true = an entry also needs the last momentum_points
+                                   #           candles (the signal candle is the last) rising for a
+                                   #           LONG, falling for a SHORT. A signal that fails it is
+                                   #           skipped; re-entry arming is unaffected
+  momentum_points: 3               # [3]       N, 2 to 10; used only when the filter is on
+  momentum_method: strict_closes   # [strict_closes]  used only when the filter is on
+                                   #   strict_closes  every close beyond the one before it
+                                   #   net_closes     the latest close beyond the oldest of the N
+                                   #   highs_lows     every high AND low beyond the one before it
+                                   #                  (the strictest)
   enable_long_positions: true      # [true]    allow LONG entries
   enable_short_positions: true     # [true]    allow SHORT entries
                                    #           [true, false] compares long+short with long-only;
@@ -185,7 +195,12 @@ parameters:
                                    #   close_below_fast_sma    close < the trigger MA
                                    #   ratchet_close           close < the highest close since
                                    #                           entry (a close-based ratcheting stop)
-                                   # SHORT mirrors each. The close-based rules are tested on each
+                                   #   ratchet_low             close < the highest candle low since
+                                   #                           entry (the entry candle's low first)
+                                   # SHORT mirrors each. Every close-based rule is a ratcheting
+                                   # stop: its level (the previous open, the MA, ...) only ever
+                                   # moves in the trade's favour (highest so far for a LONG), never
+                                   # loosens. The close-based rules are tested on each
                                    # completed signal candle (from the entry candle) and fill at the
                                    # next 5m bar's open; they have no intraday or gap stop.
                                    # A list sweeps the rules; atr_period, atr_multiplier and

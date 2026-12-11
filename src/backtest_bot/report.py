@@ -35,6 +35,7 @@ RUN_CONFIG_COLUMNS = [
     "force_close_before_days_remain_expiry", "roll_on_force_close", "enable_long_sma_filter",
     "long_sma_filter_period", "enable_long_positions", "enable_short_positions",
     "exit_rule", "ma_type", "entry_mode",
+    "use_momentum_filter", "momentum_points", "momentum_method",
     "starting_capital", "lot_size", "contract_multiplier", "margin_pct", "max_lots",
     "start_date", "end_date", "data_lookahead", "max_data_gap_minutes",
     "cost_model_enabled", "re_entry_mode", "dynamic_position_sizing",
