@@ -7,6 +7,8 @@ both from an in-memory continuous futures series instead (spec §3), built once
 per (symbol, timeframe, roll_days, adjustment). Each worker thread uses its
 own DuckDB cursor.
 Results come back in cell order, so output is identical for any worker count.
+With `collect=False` the results are not kept: `on_done` is the only consumer, so a
+large sweep holds one result per worker in memory instead of every cell's result.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from backtest_bot.instruments import make_vehicle
 
 
 def run_sweep(con, cfg: RunConfig, cells: list[Cell], on_done=None,
-              series: dict | None = None) -> list[CellResult]:
+              series: dict | None = None, collect: bool = True) -> list[CellResult]:
     index_cells = [c for c in cells if continuous.series_key(c) is None]
     groups: dict[tuple[str, str], int] = {}
     for c in index_cells:
@@ -41,7 +43,7 @@ def run_sweep(con, cfg: RunConfig, cells: list[Cell], on_done=None,
             local.cur = con.cursor()
         return local.cur
 
-    def work(cell: Cell) -> CellResult:
+    def work(cell: Cell) -> CellResult | None:
         skey = continuous.series_key(cell)
         if skey is None:
             frame = frames[(cell.instrument.symbol, cell.params.timeframe)]
@@ -53,10 +55,12 @@ def run_sweep(con, cfg: RunConfig, cells: list[Cell], on_done=None,
         result = run_cell(cfg, cell, candles, cell_bars, vehicle)
         if on_done is not None:
             on_done(result)
-        return result
+        return result if collect else None
 
     workers = min(cfg.workers, max(len(cells), 1))
     if workers == 1:
-        return [work(c) for c in cells]
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(work, cells))
+        out = [work(c) for c in cells]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            out = list(pool.map(work, cells))
+    return out if collect else []

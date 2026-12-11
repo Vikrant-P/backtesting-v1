@@ -86,27 +86,34 @@ def run(config: Path = typer.Argument(..., help="YAML run configuration"),
     report.write_run_config(root, cfg, cells)
     lock = threading.Lock()
     done = [0]
+    summaries: list = []   # one small Summary per finished cell; results are not kept
 
-    def progress(result) -> None:
+    def finish(result) -> None:
+        """Runs in the worker as each cell completes: write its files, keep only the
+        summary and let the result (trades, mark-to-market curve) be freed."""
+        s = summarize(result, cfg.dynamic_position_sizing)
+        report.write_cell(root, result)
         with lock:
+            summaries.append(s)
             done[0] += 1
-            s = summarize(result, cfg.dynamic_position_sizing)
             typer.echo(f"[{done[0]}/{len(cells)}] {result.cell.label}: "
                        f"{s.filled_trades} filled, {s.na_trades} NA, "
                        f"{s.insufficient_margin_skips} margin skips, "
                        f"net {s.total_net_pnl:,.2f}")
 
+    def write_summary() -> None:
+        # Cell order, whatever order the workers finished in.
+        report.write_summary(root, sorted(summaries, key=lambda x: x.cell))
+
     try:
-        results = run_sweep(con, cfg, cells, on_done=progress, series=series)
-        summaries = []
-        for r in results:
-            report.write_cell(root, r)
-            summaries.append(summarize(r, cfg.dynamic_position_sizing))
-        report.write_summary(root, summaries)
+        run_sweep(con, cfg, cells, on_done=finish, series=series, collect=False)
+        write_summary()
     except KeyboardInterrupt:
+        write_summary()   # the cells that finished are already on disk
         _err(f"Interrupted — partial output left at {root}")
         raise typer.Exit(1)
     except Exception as e:  # noqa: BLE001 — every runtime failure exits 1 with context
+        write_summary()
         _err(f"Run failed: {type(e).__name__}: {e}")
         raise typer.Exit(1)
     finally:
