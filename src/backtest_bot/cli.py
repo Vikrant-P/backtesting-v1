@@ -21,6 +21,8 @@ from backtest_bot.metrics import summarize
 from backtest_bot.sweep import run_sweep
 from backtest_bot.validation import DataValidationError, validate_coverage, warmup_warnings
 
+SWEEP_DUCKDB_THREADS = 2
+
 app = typer.Typer(add_completion=False, help="SMA-crossover backtesting engine (v1).")
 
 
@@ -81,6 +83,10 @@ def run(config: Path = typer.Argument(..., help="YAML run configuration"),
     if dry_run:
         raise typer.Exit(0)
 
+    # The sweep's point lookups are tiny; DuckDB's default of one thread per core on
+    # top of `workers` threads only oversubscribes the CPU (startup scans above
+    # keep all cores).
+    con.execute(f"PRAGMA threads={SWEEP_DUCKDB_THREADS}")
     started = time.monotonic()
     root = _new_run_root(output_dir)
     report.write_run_config(root, cfg, cells)

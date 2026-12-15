@@ -24,6 +24,7 @@ from backtest_bot.instruments import make_vehicle
 
 def run_sweep(con, cfg: RunConfig, cells: list[Cell], on_done=None,
               series: dict | None = None, collect: bool = True) -> list[CellResult]:
+    data.clear_lookup_cache()  # answers are only valid for this connection's data
     index_cells = [c for c in cells if continuous.series_key(c) is None]
     groups: dict[tuple[str, str], int] = {}
     for c in index_cells:

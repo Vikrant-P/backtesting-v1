@@ -6,6 +6,8 @@ fixed literals below. `open`/`high`/`low`/`close` are always quoted.
 
 from __future__ import annotations
 
+import functools
+import threading
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
@@ -36,6 +38,41 @@ def connect_readonly(database_path: str) -> duckdb.DuckDBPyConnection:
         else:
             cause = msg
         raise ConfigError(f"cannot open database {database_path!r}: {cause}") from e
+
+
+# ---------------------------------------------------------------------------
+# Lookup cache
+# ---------------------------------------------------------------------------
+# The database is opened read-only, so a lookup's answer never changes during a
+# run. Cells of a sweep repeat the same contract/minute lookups, so the point
+# lookups below are memoised across cells and threads. The key leaves out the
+# connection. `None` answers are cached too. A full cache is simply emptied.
+
+_CACHE_MAX = 2_000_000
+_cache: dict = {}
+_cache_lock = threading.Lock()
+
+
+def clear_lookup_cache() -> None:
+    with _cache_lock:
+        _cache.clear()
+
+
+def _memoised(fn):
+    @functools.wraps(fn)
+    def wrapper(con, *args):
+        key = (fn.__name__, args)
+        try:
+            return _cache[key]
+        except KeyError:
+            pass
+        value = fn(con, *args)
+        with _cache_lock:
+            if len(_cache) >= _CACHE_MAX:
+                _cache.clear()
+            _cache[key] = value
+        return value
+    return wrapper
 
 
 def _day_start(d: date) -> datetime:
@@ -161,6 +198,7 @@ def expiry_bounds(con, instrument_type: str, symbol: str):
 # Contract selection and price lookups (spec §2 data_lookahead, §6, §7)
 # ---------------------------------------------------------------------------
 
+@_memoised
 def nearest_expiry(con, instrument_type: str, symbol: str, from_date: date,
                    min_days: int) -> date | None:
     """Nearest expiry at least `min_days` calendar days after `from_date`."""
@@ -178,30 +216,37 @@ class Price:
 
 
 def _first_row(con, sql: str, params: list) -> Price | None:
+    # Point lookups ORDER BY ts with no LIMIT: with `LIMIT 1` DuckDB plans a TopN
+    # that stops pruning on the large options table (about 30x slower). Their
+    # windows are at most `data_lookahead` + 1 minutes wide, so fetchone() on the
+    # ordered result reads the same first row.
     row = con.execute(sql, params).fetchone()
     if row is None or row[1] is None:
         return None  # no row in the window, or the first row has a NULL close
     return Price(row[0], float(row[1]))
 
 
+@_memoised
 def option_price(con, symbol: str, expiry: date, option_type: str, strike: float,
                  ts: datetime, lookahead: int) -> Price | None:
     return _first_row(
         con,
         'SELECT ts, "close" FROM options WHERE symbol = ? AND expiry = ? '
-        'AND option_type = ? AND strike = ? AND ts >= ? AND ts <= ? ORDER BY ts LIMIT 1',
+        'AND option_type = ? AND strike = ? AND ts >= ? AND ts <= ? ORDER BY ts',
         [symbol, expiry, option_type, strike, ts, ts + timedelta(minutes=lookahead)])
 
 
+@_memoised
 def future_price(con, symbol: str, expiry: date, ts: datetime,
                  lookahead: int) -> Price | None:
     return _first_row(
         con,
         'SELECT ts, "close" FROM futures WHERE symbol = ? AND expiry = ? '
-        'AND ts >= ? AND ts <= ? ORDER BY ts LIMIT 1',
+        'AND ts >= ? AND ts <= ? ORDER BY ts',
         [symbol, expiry, ts, ts + timedelta(minutes=lookahead)])
 
 
+@_memoised
 def option_anchor(con, symbol: str, expiry: date, option_type: str,
                   ts: datetime, lookahead: int) -> datetime | None:
     """Earliest minute in [ts, ts+lookahead] with any non-NULL close for the chain."""
@@ -215,11 +260,17 @@ def option_anchor(con, symbol: str, expiry: date, option_type: str,
 def strikes_at(con, symbol: str, expiry: date, option_type: str,
                ts: datetime) -> list[float]:
     """Sorted distinct strikes with a non-NULL close at exactly `ts`."""
+    return list(_strikes_at(con, symbol, expiry, option_type, ts))
+
+
+@_memoised
+def _strikes_at(con, symbol: str, expiry: date, option_type: str,
+                ts: datetime) -> tuple[float, ...]:
     rows = con.execute(
         'SELECT DISTINCT strike FROM options WHERE symbol = ? AND expiry = ? '
         'AND option_type = ? AND ts = ? AND "close" IS NOT NULL AND strike IS NOT NULL',
         [symbol, expiry, option_type, ts]).fetchall()
-    return sorted(float(r[0]) for r in rows)
+    return tuple(sorted(float(r[0]) for r in rows))
 
 
 # --- price series for intra-trade marks (spec §12 "Mark-to-market drawdown") ---
